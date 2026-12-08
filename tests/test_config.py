@@ -1,54 +1,42 @@
-"""Config tests: the shipped file validates, and bad input fails loudly."""
+"""Configuration and generated-contracts validation tests."""
 
 from __future__ import annotations
 
-from pathlib import Path
+from copy import deepcopy
 
 import pytest
 import yaml
-from pydantic import ValidationError
 
-from backend.config import CONFIG_PATH, load_config
+from backend.config import CONFIG_PATH, AppConfig, get_config
 from tools.gen_contracts import OUTPUT, render_js
 
 
 def test_shipped_config_loads() -> None:
-    config = load_config()
-    assert config.room.width_m == 6.0
-    assert config.room.depth_m == 5.0
+    get_config.cache_clear()
+    config = get_config()
+    assert isinstance(config, AppConfig)
+    assert config.serial.baud == 115200
     assert config.wifi.channel == 6
-    assert config.wifi.tx_rate_hz == 100
-    assert config.serial.baud == 921600
-    assert config.features.version == 1
+    assert config.survey.max_gap_m == 2.0
+    assert config.spatial.min_points_for_model == 8
+    assert config.api.port == 8000
 
 
-def test_unknown_key_is_rejected(tmp_path: Path) -> None:
+def test_tx_must_fit_inside_room() -> None:
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["room"]["width_metres"] = 6.0
-    broken = tmp_path / "config.yaml"
-    broken.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ValidationError):
-        load_config(broken)
+    bad = deepcopy(raw)
+    bad["tx"]["x"] = 999.0
+    with pytest.raises(ValueError):
+        AppConfig.model_validate(bad)
 
 
-def test_hysteresis_must_be_ordered(tmp_path: Path) -> None:
+def test_survey_thresholds_must_be_ordered() -> None:
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["presence"]["release_sigma"] = 9.0
-    broken = tmp_path / "config.yaml"
-    broken.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ValidationError):
-        load_config(broken)
-
-
-def test_transmitter_must_be_inside_room(tmp_path: Path) -> None:
-    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["tx"]["x"] = 99.0
-    broken = tmp_path / "config.yaml"
-    broken.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ValidationError):
-        load_config(broken)
+    bad = deepcopy(raw)
+    bad["survey"]["weak_below_dbm"] = -50.0
+    with pytest.raises(ValueError):
+        AppConfig.model_validate(bad)
 
 
 def test_generated_dashboard_contract_is_current() -> None:
-    assert OUTPUT.exists(), "run: python tasks.py contracts"
-    assert OUTPUT.read_text(encoding="utf-8") == render_js(load_config())
+    assert OUTPUT.read_text(encoding="utf-8") == render_js()

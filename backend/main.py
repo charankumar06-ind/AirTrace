@@ -1,8 +1,7 @@
-"""AirTrace entry point: ``python -m backend.main [--simulate]``.
+"""AirTrace entry point.
 
-Without ``--simulate`` the API and dashboard still start, but the frame source is
-the (not yet wired) serial reader, so the UI shows the disconnected state. That is
-deliberate: M3 adds ``serial_reader`` and the overlay is already honest.
+``python -m backend.main``                 read the RX board over USB serial
+``python -m backend.main --simulate``      generate simulated serial lines
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from backend.config import get_config
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the AirTrace API and dashboard")
-    parser.add_argument("--simulate", action="store_true", help="generate simulated CSI")
+    parser.add_argument("--simulate", action="store_true", help="generate simulated serial lines")
     parser.add_argument("--host", default=None, help="bind address (default from config)")
     parser.add_argument("--port", type=int, default=None, help="port (default from config)")
     parser.add_argument("--log-level", default="info")
@@ -33,8 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or config.api.host
     port = args.port or config.api.port
     if not args.simulate:
-        logging.getLogger("airtrace").warning(
-            "serial input arrives in M3; serving the disconnected state"
+        logging.getLogger("airtrace").info(
+            "serial mode at %d baud; waiting for the RX board",
+            config.serial.baud,
         )
     uvicorn.run(app, host=host, port=port, log_level=args.log_level)
     return 0

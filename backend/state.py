@@ -1,318 +1,454 @@
-"""Runtime state: frames in, one honest snapshot out.
+"""Runtime state: parsed serial lines in, one validated snapshot out.
 
-Holds the rolling window the feature path needs, the link statistics the panels
-show, the presence detector, the security analyzer and the Mode A heatmap. It
-never invents data: a field that has no evidence is ``None``.
+Freshness uses computer arrival time (``time.monotonic()``): if no P line from
+the selected TX source arrives within 2 s, live link metrics become ``None``
+and the status chip becomes ``No data``.
 """
 
 from __future__ import annotations
 
-import math
+import contextlib
+import logging
+import time
 from collections import deque
-from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 
 from backend import contracts
-from backend.config import AppConfig
-from backend.contracts import CsiFrame, Frame, StatsFrame
-from backend.features import frame_amplitude
-from backend.link_stats import LinkTracker
-from backend.presence import PresenceDetector, PresenceState
-from backend.security import Alert, ApObservation, SecurityAnalyzer
-from backend.spatial_model import GridPrediction, SpatialModel, SurveyCell
+from backend.config import AppConfig, SerialConfig
+from backend.devices import DeviceTable
+from backend.lines import DeviceStatsLine, ErrorLine, HelloLine, LinkSummary, TxStatsLine
+from backend.store import Store
+from backend.survey_v6 import SurveyV6
 
-WATERFALL_COLUMNS = 60
-PPS_WINDOW_S = 2.0
+PPS_WINDOW_S = 5.0
+NO_DATA_AFTER_MS = 2000.0
+DEGRADED_LOSS_PCT = 15.0
+
+LOG = logging.getLogger("airtrace.state")
 
 
 def _iso_now() -> str:
-    from datetime import datetime
-
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-@dataclass
-class _ApSeen:
-    observation: ApObservation
-    first_seen: str
-    last_seen: str
-
-
 class RuntimeState:
-    """Everything the API serves, updated from frames."""
+    """Everything the API serves, updated from parsed serial lines."""
 
-    def __init__(self, config: AppConfig, source: str) -> None:
-        self._config = config
+    def __init__(self, config: AppConfig, source: str, store: Store | None = None) -> None:
         self.source = source
-        self.mode = "B" if source != "simulated" else "A"
-        self.presence = PresenceDetector(config)
-        self.security = SecurityAnalyzer(
-            rssi_jump_db=config.security.rssi_jump_db,
-            history_len=config.security.rssi_history_len,
-        )
-        self.spatial = SpatialModel(config)
-        self._prediction: GridPrediction | None = None
+        self.store = store if store is not None else Store(":memory:")
+        self._config = self._restore_settings(config)
+        self.survey = SurveyV6(self._config, self.store, source)
+        self.devices = DeviceTable(simulated=(source == contracts.SOURCE_SIMULATED))
+        self._restore_devices()
 
-        rate = config.wifi.tx_rate_hz
-        self._frames: deque[CsiFrame] = deque(maxlen=max(3 * rate, config.features.window_packets))
-        self._waterfall: deque[np.ndarray] = deque(maxlen=WATERFALL_COLUMNS)
-        self._rssi_history: deque[tuple[float, float, bool, int]] = deque(maxlen=600)
-        self._aps: dict[str, _ApSeen] = {}
-        self._alerts: list[Alert] = []
-        self._last_frame_t: float | None = None
-        self._last_scan_t: float | None = None
+        self._pending_samples: list[dict[str, object]] = []
+        self._sample_flush_t = 0.0
+        self._debug: dict[str, object] = {
+            "available": False,
+            "lines": [],
+            "line_count": 0,
+            "parsed": 0,
+            "malformed": 0,
+            "ignored": 0,
+            "rate_hz": 0.0,
+            "last_error": None,
+        }
+        self._wifi_summary: dict[str, Any] = {
+            "count": None,
+            "alerts": None,
+            "esp_channel": None,
+            "overlap_count": None,
+            "router_clear": None,
+            "scanned": False,
+        }
+        self._rssi_history: deque[tuple[float, float]] = deque(maxlen=600)
+        self._last_rssi: int | None = None
+        self._last_selected_pkt_t: float | None = None
         self._started_t: float | None = None
-        self._presence_state: PresenceState = self.presence.update([], 0.0)
-        self._pps = 0.0
-        self._loss_pct = 0.0
-        # Sequence-based link tracking; the two boards' clocks are never compared.
-        self.link = LinkTracker(window_s=PPS_WINDOW_S)
-        self.device_stats: StatsFrame | None = None
-        self._survey_samples: dict[int, list[float]] = {}
-        self._survey_active = False
-        # Filled by the runtime; both are "simulated" only and never measurements.
-        self.scenario: str | None = None
-        self.impairment: str | None = None
+        self._serial_disconnected: bool = False
+        self.last_rx_port: str | None = self._load_last_rx_port()
+
+    def _load_last_rx_port(self) -> str | None:
+        try:
+            val = self.store.get_setting("last_rx_port")
+            return val if isinstance(val, str) and val.strip() else None
+        except Exception:  # noqa: BLE001
+            return None
 
     # -- configuration ---------------------------------------------------- #
 
-    def set_authorized(self, authorized: list) -> None:
-        self.security.set_authorized(authorized)
+    def _restore_settings(self, config: AppConfig) -> AppConfig:
+        updates: dict[str, object] = {}
+        try:
+            stored_thresholds = self.store.get_setting("thresholds_v6")
+            stored_serial = self.store.get_setting("serial")
+            stored_survey_cfg = self.store.get_setting("survey_v6")
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("settings restore failed: %s", error)
+            return config
+        if isinstance(stored_thresholds, dict):
+            with contextlib.suppress(Exception):
+                updates["survey"] = config.survey.model_copy(update=stored_thresholds)
+        if isinstance(stored_survey_cfg, dict):
+            with contextlib.suppress(Exception):
+                cur_survey = updates.get("survey", config.survey)
+                assert isinstance(cur_survey, type(config.survey))
+                patch = {
+                    k: stored_survey_cfg[k]
+                    for k in (
+                        "record_seconds",
+                        "max_gap_m",
+                        "unstable_std_db",
+                        "rerecord_warn_db",
+                        "rx_height_m",
+                    )
+                    if k in stored_survey_cfg
+                }
+                if patch:
+                    updates["survey"] = cur_survey.model_copy(update=patch)
+        if isinstance(stored_serial, dict):
+            with contextlib.suppress(Exception):
+                updates["serial"] = SerialConfig.model_validate(
+                    {**config.serial.model_dump(), **stored_serial}
+                )
+        return config.model_copy(update=updates) if updates else config
 
-    def set_mode(self, mode: str) -> str:
-        if mode not in contracts.WS_MODES:
-            raise ValueError(f"unknown mode {mode!r}")
-        self.mode = mode
-        return self.mode
+    def _restore_devices(self) -> None:
+        if self.devices.simulated:
+            return
+        try:
+            selected_tx = self.store.get_setting("selected_tx")
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            self.devices.restore(selected_tx=selected_tx if isinstance(selected_tx, str) else None)
+        except ValueError as error:
+            LOG.warning("stored TX selection ignored: %s", error)
 
     # -- ingest ----------------------------------------------------------- #
 
-    def ingest(self, frames: list[Frame], now: float) -> None:
+    def ingest_summaries(self, items: list[object], now: float, *, port: str | None = None) -> None:
+        """Ingest parsed HELLO / P / S records using computer arrival time ``now``."""
         if self._started_t is None:
             self._started_t = now
-        for frame in frames:
-            if isinstance(frame, StatsFrame):
-                self.device_stats = frame
-        csi_frames = [frame for frame in frames if isinstance(frame, CsiFrame)]
-        if not csi_frames:
-            return
+        wall = time.time()
+        active_port = port if port is not None else self._config.serial.port
 
-        for frame in csi_frames:
-            self._frames.append(frame)
-            self.link.observe(frame.seq, now)
-            if self._survey_active:
-                self._record_survey_sample(frame)
-
-        last = csi_frames[-1]
-        self._last_frame_t = now
-        self._waterfall.append(frame_amplitude(last))
-        self._presence_state = self.presence.update(csi_frames, now)
-        self._rssi_history.append(
-            (now, float(last.rssi), self._presence_state.present, self._presence_state.motion_score)
-        )
-
-        self._pps = self.link.pps(now)
-        self._loss_pct = self.link.loss_pct()
-
-    # -- survey ----------------------------------------------------------- #
-
-    def start_survey(self) -> int:
-        self._survey_active = True
-        self._survey_samples.clear()
-        return self._current_cell_index()
-
-    def stop_survey(self) -> dict[str, object]:
-        self._survey_active = False
-        cells: list[SurveyCell] = []
-        cells_grid = contracts.grid_cells(self._config.room)
-        for index, samples in sorted(self._survey_samples.items()):
-            if not samples:
-                continue
-            cell = cells_grid[index]
-            cells.append(
-                SurveyCell(
-                    x=float(cell["x"]),
-                    y=float(cell["y"]),
-                    rssi=float(np.mean(samples)),
-                    samples=len(samples),
+        for item in items:
+            self._serial_disconnected = False
+            if isinstance(item, HelloLine):
+                self.devices.observe_hello(item, now, active_port)
+                if (
+                    item.role == "RX"
+                    and self.source == contracts.SOURCE_LIVE
+                    and active_port
+                    and active_port != "SIMULATED"
+                    and active_port != self.last_rx_port
+                ):
+                    self.last_rx_port = active_port
+                    with contextlib.suppress(Exception):
+                        self.store.set_setting("last_rx_port", active_port)
+            elif isinstance(item, DeviceStatsLine):
+                self.devices.observe_rx_activity(active_port, now)
+                self.devices.observe_stats(item, now)
+            elif isinstance(item, TxStatsLine):
+                self.devices.observe_tx_stats(item, now, active_port)
+            elif isinstance(item, ErrorLine):
+                self.devices.observe_error(item, now)
+            elif isinstance(item, LinkSummary):
+                self.devices.observe_rx_activity(active_port, now)
+                self.devices.observe_packet(item, now)
+                if not self.devices.is_selected(item.src_mac):
+                    continue
+                self._last_selected_pkt_t = now
+                self._last_rssi = int(item.rssi)
+                self._rssi_history.append((now, float(item.rssi)))
+                self.survey.add(now, float(item.rssi), item.src_mac)
+                self._pending_samples.append(
+                    {
+                        "ts": wall,
+                        "source": self.source,
+                        "seq": item.seq,
+                        "rssi": item.rssi,
+                        "tx_ms": item.tx_ms,
+                        "rx_ms": item.rx_ms,
+                        "src_mac": item.src_mac,
+                    }
                 )
-            )
-        if len(cells) >= 1:
-            self.spatial.fit(cells)
-            self._prediction = self.spatial.predict()
-        return {
-            "cells": len(cells),
-            "samples": sum(len(samples) for samples in self._survey_samples.values()),
-            "method": self.spatial.method,
-        }
+        self._flush_samples(now)
 
-    def _current_cell_index(self) -> int:
-        columns, rows = contracts.grid_dimensions(self._config.room)
-        cell_w = self._config.room.width_m / columns
-        cell_d = self._config.room.depth_m / rows
-        column = min(columns - 1, max(0, int(self._config.rx.x // cell_w)))
-        row = min(rows - 1, max(0, int(self._config.rx.y // cell_d)))
-        return row * columns + column
+    def mark_serial_disconnected(self, error: str | None = None) -> None:
+        self.devices.mark_disconnected(error)
+        self._serial_disconnected = True
+        self._last_selected_pkt_t = None
+        self._last_rssi = None
 
-    def _record_survey_sample(self, frame: CsiFrame) -> None:
-        index = self._current_cell_index()
-        self._survey_samples.setdefault(index, []).append(float(frame.rssi))
+    def set_debug(self, payload: dict[str, object]) -> None:
+        self._debug = dict(payload)
 
-    def set_prediction(self, prediction: GridPrediction) -> None:
-        self._prediction = prediction
+    def set_wifi_summary(self, summary: dict[str, Any]) -> None:
+        self._wifi_summary = dict(summary)
+
+    def _flush_samples(self, now: float, *, force: bool = False) -> None:
+        if not self._pending_samples:
+            return
+        if not force and len(self._pending_samples) < 50 and now - self._sample_flush_t < 1.0:
+            return
+        batch = self._pending_samples
+        self._pending_samples = []
+        self._sample_flush_t = now
+        try:
+            self.store.add_samples(batch)
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("sample persistence failed: %s", error)
+
+    def _rssi_stats(self, seconds: float, now: float) -> tuple[float | None, float | None]:
+        values = [rssi for stamp, rssi in self._rssi_history if now - stamp <= seconds]
+        if not values:
+            return None, None
+        return round(float(np.median(values)), 1), round(float(np.std(values)), 2)
+
+    def _rssi_minmax(self, seconds: float, now: float) -> tuple[float | None, float | None]:
+        values = [rssi for stamp, rssi in self._rssi_history if now - stamp <= seconds]
+        if not values:
+            return None, None
+        return round(float(min(values)), 1), round(float(max(values)), 1)
 
     # -- periodic tick ---------------------------------------------------- #
 
-    def tick(
-        self,
-        now: float,
-        aps: list[ApObservation] | None = None,
-        now_iso: str | None = None,
-    ) -> None:
-        stamp = now_iso or _iso_now()
+    def tick(self, now: float, wifi_summary: dict[str, Any] | None = None) -> None:
         if self._started_t is None:
             self._started_t = now
-        if aps is not None:
-            self._last_scan_t = now
-            for observation in aps:
-                key = observation.normalised_bssid()
-                existing = self._aps.get(key)
-                if existing is None:
-                    self._aps[key] = _ApSeen(observation, stamp, stamp)
-                else:
-                    existing.observation = observation
-                    existing.last_seen = stamp
-            self._alerts = self.security.observe(aps, now, stamp)
+        if wifi_summary is not None:
+            self._wifi_summary = dict(wifi_summary)
 
-    # -- outputs ---------------------------------------------------------- #
+        status, _ = self.link_health(now)
+        selected = self.devices.selected_source()
+        if selected is not None:
+            snap = selected.tracker.snapshot(now)
+            expected, received = snap.expected, snap.received
+        else:
+            expected, received = 0, 0
+        self.survey.tick(now, expected, received, stale=(status == "NO DATA"))
+        self._flush_samples(now)
 
-    @property
-    def calibrated(self) -> bool:
-        return self._presence_state.calibrated
+    # -- room, transmitter, recording -------------------------------------- #
 
-    @property
-    def alerts(self) -> list[Alert]:
-        return self._alerts
+    def set_tx(self, x: float, y: float, estimated_m: float | None = None) -> dict[str, object]:
+        return self.survey.set_tx(x, y, estimated_m)
 
-    @property
-    def aps(self) -> list[dict[str, object]]:
-        return [
-            {
-                "ssid": seen.observation.ssid,
-                "bssid": seen.observation.bssid,
-                "channel": seen.observation.channel,
-                "security": seen.observation.security,
-                "rssi": seen.observation.rssi,
-                "first_seen": seen.first_seen,
-                "last_seen": seen.last_seen,
+    def set_thresholds(self, strong_dbm: float, weak_below_dbm: float) -> dict[str, float]:
+        return self.survey.set_thresholds(strong_dbm, weak_below_dbm)
+
+    def reset_thresholds(self) -> dict[str, float]:
+        return self.survey.set_thresholds(
+            contracts.DEFAULT_STRONG_DBM, contracts.DEFAULT_WEAK_BELOW_DBM
+        )
+
+    def select_tx_source(self, mac: str | None) -> dict[str, object]:
+        selected = self.devices.select_tx(mac)
+        self._rssi_history.clear()
+        self._last_rssi = None
+        self._last_selected_pkt_t = None
+        if not self.devices.simulated:
+            try:
+                self.store.set_setting("selected_tx", selected)
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("TX selection persistence failed: %s", error)
+        return self.devices_snapshot()
+
+    def set_serial_settings(self, port: str | None, baud: int) -> dict[str, object]:
+        serial_cfg = SerialConfig(port=port, baud=baud)
+        self._config = self._config.model_copy(update={"serial": serial_cfg})
+        try:
+            self.store.set_setting("serial", serial_cfg.model_dump())
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("serial settings persistence failed: %s", error)
+        return serial_cfg.model_dump()
+
+    def devices_snapshot(self, now: float | None = None) -> dict[str, object]:
+        stamp = time.monotonic() if now is None else now
+        snap = self.devices.snapshot(stamp)
+        rx = snap["rx"]
+        if isinstance(rx, dict):
+            rx["configured_port"] = self._config.serial.port
+            rx["configured_baud"] = self._config.serial.baud
+        return snap
+
+    def can_record(self, now: float) -> str | None:
+        """The first reason recording is impossible, or ``None``."""
+        gate = self.devices.gate_reason(now)
+        if gate is not None:
+            return gate
+        if not self.survey.tx_placed:
+            return "Place the transmitter on the map first (step 3)."
+        if self.survey.room is None:
+            return "Draw the room outline first (step 2)."
+        return None
+
+    def start_recording(
+        self,
+        now: float,
+        x: float,
+        y: float,
+        *,
+        seconds: float | None = None,
+        rx_height_m: float | None = None,
+        point_id: int | None = None,
+    ) -> dict[str, object]:
+        reason = self.can_record(now)
+        if reason is not None:
+            raise ValueError(reason)
+        selected = self.devices.selected_source()
+        assert selected is not None
+        snap = selected.tracker.snapshot(now)
+        return self.survey.start_recording(
+            now,
+            x,
+            y,
+            seconds=seconds,
+            rx_height_m=rx_height_m,
+            expected=snap.expected,
+            received=snap.received,
+            src_mac=selected.mac,
+            point_id=point_id,
+        )
+
+    # -- link -------------------------------------------------------------- #
+
+    def esp_channel(self) -> int | None:
+        rx = self.devices.rx
+        return int(rx["channel"]) if rx and rx.get("channel") is not None else None
+
+    def link_age_ms(self, now: float) -> float | None:
+        selected = self.devices.selected_source()
+        if selected is None:
+            return None
+        return round(max(0.0, (now - selected.last_seen) * 1000.0), 1)
+
+    def link_health(self, now: float) -> tuple[str, str]:
+        """Single backend rule for the status chip."""
+        if self._serial_disconnected:
+            return (
+                "NO DATA",
+                self.devices.port_error or "RX disconnected — check the USB cable and port",
+            )
+        selected = self.devices.selected_source()
+        if selected is None:
+            return "NO DATA", "No P line for the selected transmitter in the last 2 s"
+        age_ms = (now - selected.last_seen) * 1000.0
+        if age_ms > NO_DATA_AFTER_MS:
+            return "NO DATA", f"No P line for {selected.mac} in the last {age_ms / 1000.0:.1f} s"
+
+        pps = selected.tracker.pps(now)
+        loss_pct = selected.tracker.loss_pct(now)
+        expected_rate = float(self._config.wifi.tx_rate_hz)
+        if loss_pct > DEGRADED_LOSS_PCT:
+            return (
+                "DEGRADED",
+                f"Packet loss {loss_pct:.1f}% exceeds {DEGRADED_LOSS_PCT:.0f}% (last 5 s)",
+            )
+        if pps < 0.5 * expected_rate:
+            return (
+                "DEGRADED",
+                f"Rate {pps:.1f} pkt/s is below 50% of {expected_rate:.0f} Hz (last 5 s)",
+            )
+        return "OK", f"Healthy: {pps:.1f} pkt/s, {loss_pct:.1f}% loss (last 5 s)"
+
+    def status_chip(self, now: float) -> dict[str, Any]:
+        if self.source == contracts.SOURCE_SIMULATED:
+            return {
+                "state": "simulated",
+                "label": "Simulated",
+                "reason": "Generated data from the built-in simulator — not real measurements.",
             }
-            for seen in self._aps.values()
-        ]
-
-    def history(self) -> list[dict[str, object]]:
-        return [
-            {"ts": round(now, 3), "rssi": rssi, "present": present, "motion_score": motion}
-            for now, rssi, present, motion in self._rssi_history
-        ]
-
-    def link_age_ms(self, now: float) -> float:
-        if self._last_frame_t is None:
-            return float(self._config.inference.stale_after_ms * 10)
-        return round(max(0.0, (now - self._last_frame_t) * 1000.0), 1)
-
-    def acknowledge(self, alert_id: str) -> bool:
-        return self.security.acknowledge(alert_id)
+        if self.devices.rx is None:
+            return {
+                "state": "rx_missing",
+                "label": "RX not found",
+                "reason": self.devices.port_error
+                or "No receiver heard. Check the USB cable and close Arduino Serial Monitor.",
+            }
+        status, reason = self.link_health(now)
+        if status == "NO DATA":
+            return {"state": "no_data", "label": "No data", "reason": reason}
+        return {"state": "receiving", "label": "Receiving", "reason": reason}
 
     def snapshot(self, now: float, now_iso: str | None = None) -> dict[str, object]:
         stamp = now_iso or _iso_now()
-        last_rssi: int | None = None
-        if self._frames:
-            last_rssi = int(self._frames[-1].rssi)
+        status, reason = self.link_health(now)
+        selected = self.devices.selected_source()
+        age_ms = self.link_age_ms(now)
+        stale = status == "NO DATA"
 
-        waterfall_values: list[list[int]] = []
-        if self._waterfall:
-            stacked = np.vstack(self._waterfall).T  # rows = subcarriers, cols = time
-            waterfall_values = np.rint(stacked).astype(int).tolist()
+        if stale or selected is None:
+            rssi_val = None
+            pps_val = None
+            loss_val = None
+            med_2s, std_2s = None, None
+            med_10s, std_10s = None, None
+            min_10s, max_10s = None, None
+            received_pkts = None
+        else:
+            rssi_val = int(selected.rssi[-1]) if selected.rssi else self._last_rssi
+            pps_val = selected.tracker.pps(now)
+            loss_val = selected.tracker.loss_pct(now)
+            snap_tr = selected.tracker.snapshot(now)
+            received_pkts = snap_tr.received
+            med_2s, std_2s = self._rssi_stats(2.0, now)
+            med_10s, std_10s = self._rssi_stats(10.0, now)
+            min_10s, max_10s = self._rssi_minmax(10.0, now)
 
         uptime = 0.0 if self._started_t is None else round(now - self._started_t, 1)
-        scan_age = None if self._last_scan_t is None else round(now - self._last_scan_t, 1)
+        survey = self.survey.snapshot(now)
+        devices = self.devices_snapshot(now)
 
         return {
             "schema_version": contracts.WS_SCHEMA_VERSION,
             "ts": stamp,
-            "mode": self.mode,
             "source": self.source,
+            "status": {
+                **self.status_chip(now),
+                "rssi": rssi_val,
+                "pps": pps_val,
+                "loss_pct": loss_val,
+                "channel": self.esp_channel(),
+                "age_ms": age_ms,
+                "port": (devices.get("rx") or {}).get("port")
+                if isinstance(devices.get("rx"), dict)
+                else None,
+                "rx_mac": (devices.get("rx") or {}).get("mac")
+                if isinstance(devices.get("rx"), dict)
+                else None,
+            },
             "link": {
-                "rssi": last_rssi,
-                "pps": self._pps,
-                "loss_pct": self._loss_pct,
-                "channel": self._config.wifi.channel,
-                "age_ms": self.link_age_ms(now),
+                "rssi": rssi_val,
+                "pps": pps_val,
+                "loss_pct": loss_val,
+                "received_packets": received_pkts,
+                "channel": self.esp_channel(),
+                "age_ms": age_ms,
+                "status": status,
+                "reason": reason,
+                "rssi_median_2s": med_2s,
+                "rssi_std_2s": std_2s,
+                "rssi_median_10s": med_10s,
+                "rssi_std_10s": std_10s,
+                "rssi_min_10s": min_10s,
+                "rssi_max_10s": max_10s,
             },
-            "presence": {
-                "present": self._presence_state.present,
-                "motion_score": self._presence_state.motion_score,
-            },
-            "activity": {
-                "label": None,
-                "status": "unavailable",
-                "reason": "no activity model trained on this feature version",
-            },
-            "position": None,
-            "heatmap": self._prediction.to_dict() if self._prediction else None,
-            "waterfall": {
-                "rows": contracts.CSI_SUBCARRIERS
-                if not waterfall_values
-                else len(waterfall_values),
-                "cols": len(waterfall_values[0]) if waterfall_values else 0,
-                "values": waterfall_values,
-            },
-            "aps": self.aps,
-            "alerts": [alert.to_dict() for alert in self._alerts],
+            **survey,
+            "devices": devices,
+            "wifi": self._wifi_summary,
+            "debug": self._debug,
             "health": {
-                "serial": {
-                    "simulated": "simulated",
-                    "live": "live",
-                    "replay": "replay",
-                }.get(self.source, "unknown"),
-                "reboots": self.link.reboots,
-                "device": None
-                if self.device_stats is None
-                else {
-                    "dropped_frames": self.device_stats.dropped_frames,
-                    "rejected_frames": self.device_stats.rejected_frames,
-                    "unparsed_frames": self.device_stats.unparsed_frames,
-                    "rx_frames": self.device_stats.rx_frames,
-                    "rate_cps": self.device_stats.rx_rate_cps,
-                    "uptime_ms": self.device_stats.uptime_ms,
-                    "channel": self.device_stats.channel,
-                    "rejected_len": self.device_stats.rejected_len_last,
-                    "rejected_mac": self.device_stats.rejected_mac,
-                    "rejected_lengths": [
-                        [length, count] for length, count in self.device_stats.rejected_lengths
-                    ],
-                    "rejected_other": self.device_stats.rejected_other,
-                },
+                "serial": self.source,
                 "uptime_s": uptime,
-                "calibrated": self._presence_state.calibrated,
-                "scan_age_s": scan_age,
-                "upstream_errors": 0,
-                "models": {
-                    "presence": "rule_based",
-                    "activity": "unavailable",
-                    "localization": "no_trained_model",
-                },
-                "scenario": self.scenario,
-                "impairment": self.impairment,
+                "reboots": selected.tracker.reboots if selected is not None else 0,
+                "port_error": self.devices.port_error,
             },
         }
-
-    # -- helpers used by tests -------------------------------------------- #
-
-    @staticmethod
-    def distance_or_none(a: tuple[float, float], b: tuple[float, float]) -> float | None:
-        if not math.isfinite(a[0]) or not math.isfinite(b[0]):
-            return None
-        return math.hypot(a[0] - b[0], a[1] - b[1])

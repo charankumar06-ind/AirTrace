@@ -1,146 +1,140 @@
-"""The WebSocket payload, as a validated model.
-
-The dashboard and the backend share one shape; tests validate every snapshot the
-simulator emits against it, so a renamed key breaks the suite instead of the UI.
-"""
+"""REST request bodies and the WebSocket snapshot check, validated by Pydantic."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class LinkPayload(_Strict):
-    rssi: float | None
-    pps: float
-    loss_pct: float
-    channel: int
-    age_ms: float
+# -- room, transmitter, points, settings ------------------------------------ #
 
 
-class PresencePayload(_Strict):
-    present: bool
-    motion_score: int = Field(ge=0, le=100)
+class RoomRequest(_Strict):
+    """Either a rectangle, a preset, or an explicit outline with obstacles."""
+
+    width_m: float | None = Field(default=None, gt=0)
+    depth_m: float | None = Field(default=None, gt=0)
+    outline: list[list[float]] | None = None
+    obstacles: list[Any] | None = None
+    quality: str | None = None
+    source: str | None = None
+    sketch: dict[str, Any] | None = None
+    preset: str | dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _has_geometry(self) -> RoomRequest:
+        if self.preset is None and self.outline is None and not (self.width_m and self.depth_m):
+            raise ValueError("Give a width and depth, an outline, or a preset.")
+        return self
 
 
-class ActivityPayload(_Strict):
-    label: str | None
-    status: Literal["ok", "unavailable", "low_confidence"]
-    reason: str | None = None
+class PresetRequest(_Strict):
+    kind: Literal["rectangle", "l_shape", "u_shape", "t_shape"]
+    params: dict[str, Any] = Field(default_factory=dict)
+    quality: str | None = None
 
 
-class PositionPayload(_Strict):
+class TxRequest(_Strict):
     x: float
     y: float
-    zone: str
-    confidence: float = Field(ge=0, le=1)
-    experimental: bool
+    estimated_m: float | None = Field(default=None, ge=0, le=10)
 
 
-class HeatmapPayload(_Strict):
-    cells: list[list[float]]
-    confidence: list[list[float]]
-    measured: list[list[bool]]
-    dead_zones: list[dict]
-    method: str
-    cell_size_m: float
+class PointRecordRequest(_Strict):
+    x: float
+    y: float
+    seconds: float | None = Field(default=None, ge=5, le=600)
+    rx_height_m: float | None = Field(default=None, ge=0, le=10)
+    point_id: int | None = None
 
 
-class ApPayload(_Strict):
-    ssid: str | None
-    bssid: str
-    channel: int
-    security: str
-    rssi: int
-    first_seen: str
-    last_seen: str
+class PointNoteRequest(_Strict):
+    note: str = Field(default="", max_length=500)
 
 
-class AlertPayload(_Strict):
-    id: str
-    severity: Literal["info", "low", "medium", "high"]
-    rule: str
-    evidence: str
-    bssid: str
-    first_seen: str
-    last_seen: str
-    acknowledged: bool
+class SettingsRequest(_Strict):
+    record_seconds: float | None = Field(default=None, ge=5, le=600)
+    max_gap_m: float | None = Field(default=None, ge=0.2, le=20)
+    unstable_std_db: float | None = Field(default=None, gt=0, le=30)
+    rerecord_warn_db: float | None = Field(default=None, gt=0, le=30)
+    rx_height_m: float | None = Field(default=None, ge=0, le=10)
+    strong_dbm: float | None = Field(default=None, lt=0, ge=-110)
+    weak_below_dbm: float | None = Field(default=None, lt=0, ge=-110)
 
 
-class WaterfallPayload(_Strict):
-    rows: int
-    cols: int
-    values: list[list[int]]
+# -- devices ---------------------------------------------------------------- #
 
 
-class DeviceStatsPayload(_Strict):
-    """Counters the RX board reports about its own stream (STATS frame)."""
-
-    dropped_frames: int
-    rejected_frames: int
-    unparsed_frames: int
-    rx_frames: int
-    rate_cps: int
-    uptime_ms: int
-    channel: int
-    rejected_len: int = 0
-    rejected_mac: str = "00:00:00:00:00:00"
-    rejected_lengths: list[list[int]] = []
-    rejected_other: int = 0
+class DeviceSelectRequest(_Strict):
+    mac: str | None = None
 
 
-class HealthPayload(_Strict):
-    serial: str
-    uptime_s: float
-    calibrated: bool
-    scan_age_s: float | None
-    upstream_errors: int
-    models: dict[str, str]
-    scenario: str | None = None
-    impairment: str | None = None
-    reboots: int = 0
-    device: DeviceStatsPayload | None = None
-
-
-class Snapshot(_Strict):
-    schema_version: int
-    ts: str
-    mode: Literal["A", "B", "C"]
-    source: Literal["live", "simulated", "replay"]
-    link: LinkPayload
-    presence: PresencePayload
-    activity: ActivityPayload
-    position: PositionPayload | None
-    heatmap: HeatmapPayload | None
-    waterfall: WaterfallPayload
-    aps: list[ApPayload]
-    alerts: list[AlertPayload]
-    health: HealthPayload
-
-
-def validate_snapshot(payload: dict) -> Snapshot:
-    """Parse and validate; raises ``pydantic.ValidationError`` on drift."""
-    return Snapshot.model_validate(payload)
-
-
-# --------------------------------------------------------------------------- #
-# Request bodies
-# --------------------------------------------------------------------------- #
-
-
-class AckRequest(_Strict):
-    id: str
-
-
-class ModeRequest(_Strict):
-    mode: Literal["A", "B", "C"]
+class SerialSettingsRequest(_Strict):
+    port: str | None = None
+    baud: int = Field(ge=9600, le=3_000_000)
 
 
 class ImpairmentRequest(_Strict):
-    kind: Literal["dropout", "stale", "loss_burst", "none"] = "dropout"
-    seconds: float = Field(default=4.0, ge=0.0, le=120.0)
+    kind: Literal["dropout", "stale", "loss_burst", "none"]
+    seconds: float = Field(gt=0, le=600)
+
+
+class SimPositionRequest(_Strict):
+    x: float
+    y: float
+
+
+# -- Wi-Fi networks --------------------------------------------------------- #
+
+
+class WifiMineEntry(_Strict):
+    ssid: str
+    bssid: str
+
+
+class WifiMineRequest(_Strict):
+    ssid: str | None = None
+    bssid: str | None = None
+    mine: bool | None = None
+    entries: list[WifiMineEntry] | None = None
+
+
+class WifiAlertAckRequest(_Strict):
+    id: str
+
+
+# -- snapshot --------------------------------------------------------------- #
+
+REQUIRED_SNAPSHOT_KEYS = (
+    "schema_version",
+    "ts",
+    "source",
+    "status",
+    "tx",
+    "room",
+    "points",
+    "recording",
+    "heatmap",
+    "analysis",
+    "devices",
+    "wifi",
+    "debug",
+    "health",
+)
+
+
+def validate_snapshot(payload: dict[str, Any]) -> None:
+    """Fail loudly if the WS payload loses a documented top-level field."""
+    missing = [key for key in REQUIRED_SNAPSHOT_KEYS if key not in payload]
+    if missing:
+        raise ValueError(f"snapshot missing keys: {', '.join(missing)}")
+    if not isinstance(payload["points"], list):
+        raise ValueError("snapshot points must be a list")
+    if not isinstance(payload["recording"], dict):
+        raise ValueError("snapshot recording must be an object")

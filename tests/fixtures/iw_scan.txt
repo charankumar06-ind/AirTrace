@@ -1,0 +1,18 @@
+BSS aa:bb:cc:dd:ee:ff(on wlan0) -- associated
+	freq: 2437
+	signal: -48.00 dBm
+	SSID: HomeNet
+	RSN:	 * Version: 1
+		 * Group cipher: CCMP
+
+BSS 11:22:33:44:55:66(on wlan0)
+	freq: 2462
+	signal: -71.50 dBm
+	SSID: CafeOpen
+	capability: ESS Privacy (0x0411)
+
+BSS 66:77:88:99:aa:bb(on wlan0)
+	freq: 5180
+	signal: -63.00 dBm
+	SSID:
+	RSN:	 * Version: 1

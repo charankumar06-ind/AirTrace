@@ -94,6 +94,25 @@ installed v5.5.6 tree under `components/esp_wifi`):
   `rx_seq`. The RX firmware uses `mac` for the sender filter, `len` for the 128-byte
   check, and `payload`/`payload_len` to find the TX sequence number.
 
+### 3b. Arduino-ESP32 (the boards actually flashed)
+
+The bench boards run `firmware/arduino/tx` and `firmware/arduino/rx` on
+Arduino-ESP32 core 3.x, target `ESP32 Dev Module`, not the ESP-IDF projects above.
+Both are ESP32-D0WD-V3 rev v3.1 (4 MB flash, 40 MHz crystal). Only one port was
+visible during the original upload, so both were flashed on COM7 with esptool
+v5.3.1; with both boards plugged in, TX is COM8 and RX is COM7. Confirm the ports
+before flashing — the upload port is not stored in the firmware.
+
+| Role | TX MAC | RX MAC |
+|---|---|---|
+| Board | ESP32-D0WD-V3 | ESP32-D0WD-V3 |
+| Station MAC | `58:2A:BD:6F:C5:14` | `8C:94:DF:6D:A2:20` |
+
+The RX sketch writes the binary serial contract at 921600 baud, so it drops into
+`backend/serial_reader.py` with no translation. The TX MAC is compiled into the RX
+sketch as the sender filter. Details, including the text-mode switch, are in
+`firmware/arduino/README.md`.
+
 ## 4. Serial device on the Pi
 
 The RX board enumerates as CP2102 or CH340. Prefer the stable `by-id` path over
@@ -111,8 +130,8 @@ name unchanged, so nothing on the Pi is needed to verify the link:
 
 ```yaml
 serial:
-  port: COM5          # or null to auto-detect a CP210x/CH340
-  baud: 921600
+  port: COM7          # the RX board; null = auto-detect a CP210x/CH340
+  baud: 115200
   frame_mode: binary  # text for the first look at the raw lines
 ```
 

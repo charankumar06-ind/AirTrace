@@ -1,102 +1,64 @@
-# AirTrace configuration - the single source of truth for every tunable.
+# AirTrace configuration - the single source of truth for tunables.
 # Validated by backend/config.py (unknown keys are rejected, so typos fail loudly).
 # Units: metres, decibels, hertz, seconds.
 
+# Used only until you draw the real room outline in step 2.
 room:
   width_m: 6.0          # x axis
   depth_m: 5.0          # y axis
-  height_m: 2.7         # z axis
-  grid_cell_m: 1.0      # survey grid pitch -> 6 x 5 = 30 cells
-  # Mode C predicts a zone, never a point. 2 x 2 m gives 3 x 3 = 9 classes
-  # here, which is the only localization accuracy a single link can defend.
-  zone_width_m: 2.0
-  zone_depth_m: 2.0
+  height_m: 2.7
 
-# Fixed transmitter (broadcast only, not connected to the Pi)
+# Initial transmitter position (you move it in step 3).
 tx:
   x: 0.5
   y: 0.5
   z: 1.2
 
-# Receiver position when the link is fixed (Mode B / Mode C). Mode A moves it.
-rx:
-  x: 3.0
-  y: 2.5
-  z: 1.0
-
 wifi:
-  channel: 6
-  bandwidth: HT20
-  # Verified against esp-csi csi_send: per-peer rate config, phymode + rate.
-  # esp_wifi_config_espnow_rate() is deprecated in ESP-IDF; do not use it.
-  espnow_phymode: WIFI_PHY_MODE_HT20
-  espnow_rate: WIFI_PHY_RATE_MCS0_LGI
-  tx_rate_hz: 100        # 20..100
-  tx_power_qdbm: 52      # 13 dBm in 0.25 dBm units (unverified on hardware)
+  channel: 6            # simulator default channel; live mode uses RX HELLO channel
+  tx_rate_hz: 50        # expected TX packet rate (20 ms interval = 50 Hz)
 
 serial:
-  # Stable device path on the Pi, e.g. /dev/serial/by-id/usb-Silicon_Labs_CP2102...
-  # null = auto-detect the first CP210x/CH340 port.
-  port: null
-  baud: 921600
-  frame_mode: binary     # binary | text
+  port: null            # null = auto-detect via HELLO,RX probe
+  baud: 115200          # firmware opens UART0 at the same rate
 
-features:
-  version: 1
-  window_packets: 100
-  hop_packets: 50
-  hampel_window: 7       # must be odd
-  hampel_sigma: 3.0
-  drop_null_subcarriers: true
-  phase_sanitize: false  # phase is not used in feature v1
+# Point recording and the honest limits of the heatmap. Room geometry is user input.
+survey:
+  record_seconds: 20     # Quick 10 / Standard 20 / Careful 60
+  countdown_seconds: 5   # 0-30 s delay before a recording begins
+  discard_seconds: 2     # ignore the first seconds while the RX settles
+  min_samples: 20        # fewer samples -> point refused, not saved
+  max_loss_pct: 15       # higher loss -> point refused, not saved
+  strong_dbm: -60        # strong >= -60 dBm
+  weak_below_dbm: -70    # weak < -70 dBm
+  unstable_std_db: 6.0   # warn (without refusing) above this standard deviation
+  rerecord_warn_db: 5.0  # warn when a re-record differs by more than this
+  rx_height_m: 1.0       # remembered receiver height
+  max_gap_m: 2.0         # no estimate farther than this from a recorded point
+  walk_bin_seconds: 1.0  # walk mode bins packets into 1 s windows
+  walk_min_spacing_m: 0.4  # thin walk points to one per this distance
 
-presence:
-  baseline_seconds: 20
-  onset_sigma: 3.0       # variance must exceed baseline by this many MADs
-  release_sigma: 0.8     # hysteresis: falls back below this
-  motion_full_scale: 4.0
-
+# Spatial interpolation. The model is chosen by leave-one-out cross-validation.
 spatial:
-  model: extra_trees     # extra_trees | idw | knn | gaussian_process
-  n_estimators: 300
   random_state: 42
-  k_neighbours: 4
+  k_neighbours: 3
   idw_power: 2.0
-
-inference:
-  ema_alpha: 0.3
-  stale_after_ms: 3000
+  min_points_for_model: 8   # below this: IDW only, and no coverage numbers
 
 api:
   host: 127.0.0.1
   port: 8000
-  ws_hz: 2
+  ws_hz: 10
 
-security:
-  scan_interval_s: 30
-  scanner: auto          # auto | nmcli | iw | netsh (netsh = Windows dev only)
-  rssi_jump_db: 15
-  rssi_history_len: 20
-  authorized_aps_path: authorized_aps.json
+wifi_panel:
+  auto_scan_s: 10
 
 paths:
-  models_supplied: models/supplied
-  models_trained: models/trained
-  data_raw: data/raw
-  data_sessions: data/sessions
-  data_streams: data/streams
   reports: reports
+  database: data/airtrace.db
 
 simulator:
   seed: 7
-  evil_twin: true
-  motion_cycle_s: 24
-  # Scripted demo: empty room -> person enters -> evil twin appears -> person leaves.
-  scenario:
-    empty_s: 25
-    occupied_s: 65
-    evil_twin_at_s: 60
-  # Deliberate misbehaviour so the stale/disconnected overlays are exercised.
   impairments:
     rssi_noise_db: 1.2
     loss_burst_every_s: 17
@@ -106,3 +68,4 @@ simulator:
     dropout_seconds: 4
     stale_at_s: 240
     stale_seconds: 7
+    base_loss_pct: 1.0

@@ -7,6 +7,27 @@ from this file into a report, README or slide as a measurement.
 The order is deliberate: each step either passes and unlocks the next, or tells you
 which assumption is wrong before you spend an hour capturing data on top of it.
 
+## Identified boards (from the upload log)
+
+| Item | TX board | RX board |
+|---|---|---|
+| Chip | ESP32-D0WD-V3 rev v3.1 | ESP32-D0WD-V3 rev v3.1 |
+| Features | Wi-Fi, BT, dual core + LP core, 240 MHz | same |
+| Crystal | 40 MHz | 40 MHz |
+| Station MAC | `58:2A:BD:6F:C5:14` | `8C:94:DF:6D:A2:20` |
+| Flash / partition | 4 MB, default 1.2 MB app | 4 MB, default 1.2 MB app |
+| Upload | COM7, esptool v5.3.1, 921600 baud | COM7, esptool v5.3.1, 921600 baud |
+| Firmware | `firmware/arduino/tx` (50 Hz, 32-byte payload) | `firmware/arduino/rx` (binary UART at 921600) |
+
+Both sketches uploaded successfully. That proves the toolchain and the boards, not
+the link: every runtime check below is still outstanding.
+
+The Arduino RX now enables promiscuous mode before CSI, because an ESP-NOW frame
+that is not addressed to the station is otherwise not delivered to the CSI hook —
+which is exactly how a board reports `CSI: ENABLED` with zero samples. The TX is
+unicast to the RX MAC by default, so its send callback reports a MAC-layer ACK.
+Neither change has been run on the boards yet.
+
 ## 0. Before touching a board
 
 | Check | Command | Pass condition |
@@ -26,24 +47,36 @@ the cable before changing anything else.
 
 ## 1. TX alone: MAC first, then rate
 
+The boards run the Arduino sketches, so flash those. `python tasks.py flash-tx`
+drives the ESP-IDF projects instead and is not what is on the boards.
+
 ```bash
-python tasks.py flash-tx --port COM5 --monitor
+arduino-cli upload --fqbn esp32:esp32:esp32 -p COM8 firmware/arduino/tx
+python -m serial.tools.miniterm COM8 115200
 ```
 
 1. Read the MAC from the boot log and write it on both the label and the bench log.
-2. Watch the 10-second achieved-rate line.
-3. Pass: rate within ~5 % of `CONFIG_ATRACE_TX_RATE_HZ` (50).
-4. If the rate is far below 50, stop here: the link budget or the rate config is
-   wrong, and every CSI timing statistic downstream would be meaningless.
+2. Watch the 5-second status block.
+3. Pass: `Sequence` advances by about 250 per block (50 Hz), and `ACK rate` is
+   near 100 % once the RX is powered (it reads 0 % with only the TX on, because
+   unicast has no peer to acknowledge).
+4. If the sequence rate is far below 50, stop here: the rate config or the link
+   budget is wrong, and every CSI timing statistic downstream would be meaningless.
 
 ## 2. RX with the TX MAC baked in
 
-Put the TX MAC into the RX config **before** flashing (menuconfig, *AirTrace RX* →
-`ATRACE_TX_MAC`), then:
+Put the TX MAC into the RX firmware **before** flashing: `TX_MAC` in
+`firmware/arduino/rx/rx.ino` (Arduino path), or menuconfig *AirTrace RX* →
+`ATRACE_TX_MAC` (ESP-IDF path). Then:
 
 ```bash
-python tasks.py flash-rx --port COM5 --monitor
+arduino-cli upload --fqbn esp32:esp32:esp32 -p COM7 firmware/arduino/rx
+python -m serial.tools.miniterm COM7 921600
 ```
+
+With both boards plugged in, the TX enumerates on COM8 and the RX on COM7; only
+one port was visible during the original upload, which is why both read COM7 in
+the firmware README history. Confirm with `python -m serial.tools.list_ports`.
 
 A wrong MAC is visible and unmistakable: frames arrive, `rejected` climbs, accepted
 CSI stays at zero. If you see that, the MAC is wrong or you flashed the wrong board —
@@ -51,16 +84,37 @@ check the label before changing code.
 
 ## 3. Text mode first
 
-In menuconfig set frame format to **Text**, flash, and read the raw lines in the
-serial monitor:
+Set `#define ATRACE_TEXT_MODE 1` in `rx/rx.ino` (menuconfig equivalent: frame
+format **Text**) and set `serial.frame_mode: text`, then read the raw lines:
 
 * `ATHELLO` shows **channel 6** and the RX MAC.
 * `ATSTATS` every second shows `rate` near 50 and `rejected` near 0.
 * `ATCSI` lines have `len = 128`.
+* The 5 s `# LINK` line is the health indicator: `accepted` near 50/s, `gaps` near
+  0, `prr` near 100 %, `rejected` 0. `foreign` counts other transmitters' frames
+  seen in promiscuous mode and is expected to be non-zero on a busy channel.
+* On the TX side, `ACK rate` should be near 100 %. A rate near 0 % means the RX is
+  off, on another channel, or `RX_MAC` is wrong — not that the CSI is broken.
 
 If `ATCSI` never appears, read the reject fields on `ATSTATS` (`rej_len`, `rej_mac`,
 histogram) before touching the parser: they say whether frames are absent or being
 refused.
+
+## 3b. Wi-Fi scan and the laptop comparison
+
+With the RX still in text mode and the TX powered:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/wifi/scan
+```
+
+* Serial Monitor shows `# SCAN n AP(s)` and one `# AP <bssid> ch=<n> rssi=<dbm> <ssid>`
+  line per network.
+* The dashboard's **Wi-Fi environment** table shows MATCH / ESP32 ONLY / LAPTOP ONLY.
+* Pass: the 5 GHz networks of the room appear as LAPTOP ONLY with the reason naming
+  the 2.4 GHz limit. If a 2.4 GHz network is LAPTOP ONLY, rescan once (timing); if it
+  stays one-sided, the ESP32 radio or the antenna is the suspect.
+* Expect a 2-4 s CSI gap during the scan (HW-7). It is not link loss.
 
 ## 4. Binary mode on the laptop
 
@@ -69,7 +123,7 @@ so the Pi is not needed yet:
 
 ```yaml
 serial:
-  port: COM5
+  port: COM7
   baud: 921600
   frame_mode: binary
 ```
@@ -84,8 +138,8 @@ Then check these numbers (5 minutes of sitting still is enough):
 |---|---|---|
 | Accepted CSI length | 128 | read `rejected_len` / the histogram in `health.device` |
 | pps at 50 Hz | ~45–50 | TX log rate, then channel mismatch |
-| `unparsed_frames` | ~0 | the `ATX1` scan is not finding the header; loss is unreliable — capture one raw payload |
-| `rejected` | ~0 | wrong TX MAC, or other ESP-NOW traffic nearby |
+| `unparsed_frames` | 0 | the RX stops headerless frames instead of forwarding them, so a non-zero value means the binary layout changed |
+| `rejected` | 0 | an AirTrace frame was refused: `rejected_len`/histogram means wrong CSI geometry, `rejected_mac` means a wrong board or MAC |
 | CRC errors | ~0 | baud or cable, then try a lower baud |
 | Loss | < 5 % | move the boards apart or change channel |
 
@@ -93,7 +147,7 @@ The same numbers, in one command (30 s, one table, and it fails any row that is
 outside the table above):
 
 ```bash
-python tasks.py bench-report --port COM5
+python tasks.py bench-report --port COM7
 ```
 
 Exit 0 means the link is ready for the survey day. It also prints the

@@ -61,3 +61,14 @@ def test_snapshot_reports_counters() -> None:
     assert snapshot.received == 2
     assert snapshot.expected == 2
     assert snapshot.reboots == 0
+
+
+def test_seq_rollover_resets_without_loss() -> None:
+    tracker = LinkTracker(window_s=2.0)
+    for seq in (65533, 65534, 65535):
+        tracker.observe(seq, now=0.02)
+    assert tracker.loss_pct() == 0.0
+    tracker.observe(0, now=0.04)
+    tracker.observe(1, now=0.06)
+    assert tracker.reboots == 1
+    assert tracker.loss_pct() == 0.0

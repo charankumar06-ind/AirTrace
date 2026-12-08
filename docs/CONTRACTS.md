@@ -16,14 +16,36 @@ cannot drift silently: `python tasks.py contracts` regenerates it.
 
 ## 1. Host link: RX board -> Raspberry Pi over USB-UART
 
-Binary framing is the default (`serial.frame_mode: binary`). Default baud
-**921600**, 8N1, no flow control.
+Default baud **115200** (the `serial.baud` setting; change it in `config.yaml` to
+match the flashed firmware), 8N1, no flow control. The ASCII line contract below
+is the default (`serial.frame_mode: lines`); binary framing is still available
+(`serial.frame_mode: binary`).
+
+### 1.0 ASCII line contract (`serial.frame_mode: lines`)
+
+```
+HELLO,<RX|TX>,<id>,<mac>,<channel>,<baud>,<fw>          reply to '?' and at boot
+P,<seq>,<rssi>,<tx_ms>,<rx_ms>,<src_mac>                one ESP-NOW packet
+C,<rx_ms>,<rssi>,<len>,<src_mac>                        one CSI summary (not mapped)
+S,RX,<rx_ms>,<packets>,<csi>,<foreign>,<dropped>        receiver counters
+```
+
+All ASCII, newline terminated. A port is identified only by a valid `HELLO`:
+`backend/devices.py` probes every port at the configured baud with `?` and reports
+anything else as unknown, never guessing from a CP210x/CH340 label. `P` carries the
+transmitting MAC: only the trusted MAC feeds the map and the survey, and every
+other MAC is counted as foreign. `C` is informational and is never mapped. Packet
+loss comes from `seq` gaps per source MAC; a decreasing `seq` resets that source's
+loss counters. Freshness uses the computer's arrival time, never `rx_ms`.
+
+The older five/seven-field `P`, six-field `C` with amplitude statistics and
+six-field `S` without the `RX` role are still accepted from an older flashed board.
 
 ```
 offset  size  field
 0       2     magic            0xA5 0x5A
 2       1     version          1
-3       1     type             0x01 CSI | 0x02 STATS | 0x03 HELLO
+3       1     type             0x01 CSI | 0x02 STATS | 0x03 HELLO | 0x04 SCAN
 4       2     payload length   uint16 little-endian
 6       N     payload
 6+N     2     CRC16-CCITT      little-endian, covers bytes 0 .. 6+N-1
@@ -85,11 +107,19 @@ Total on the wire: `6 + 13 + 128 + 2 = 149 bytes`.
 64 2   rejected_other     uint16  rejects whose length found no free slot
 ```
 
-`rejected_frames` is the data-integrity counter: a callback with the wrong length
-or the wrong sender is dropped and counted, never accepted silently.
-`unparsed_frames` is a bring-up signal: when it is not zero, the RX could not find
-`ATX1` in the 802.11 payload and used its own sequence counter, so the loss figure
-from those frames is not meaningful.
+`rejected_frames` is the data-integrity counter: an AirTrace frame that could not
+be used is dropped and counted, never accepted silently. It increments for a frame
+from the transmitter whose CSI length is not 128, for a frame from the transmitter
+whose `ATX1` header cannot be read, and for an `ATX1` frame from any other MAC (a
+wrong TX MAC in the sketch, or a second transmitter on the channel).
+
+The RX enables promiscuous mode, because an ESP-NOW frame that is not addressed to
+the station is otherwise not delivered to the CSI hook — a board could report
+`CSI: ENABLED` while capturing nothing. Ambient frames on the channel therefore
+reach the callback, but those without an `ATX1` header are ignored and not
+forwarded, so they never enter the CSI stream, the loss figures or the counters.
+`unparsed_frames` is consequently 0 in normal operation; it stays in the frame for
+wire compatibility and would only move if unheadered frames were forwarded again.
 
 **Why the extra three fields exist.** If the CSI length for a given HT/MCS0
 configuration is not 128 bytes, every callback is rejected and the stream is simply
@@ -128,7 +158,8 @@ documented as a bring-up aid, not a capture format for real measurements.
 
 ### 1.6 Bandwidth budget
 
-Usable capacity at 921600 baud 8N1 is `921600 / 10 = 92,160 B/s` (theoretical).
+Usable capacity at 115200 baud 8N1 is `115200 / 10 = 11,520 B/s` (theoretical);
+at 921600 it is `92,160 B/s`. Both are settings, not assumptions.
 One CSI frame is 149 bytes; STATS adds 74 bytes (66 + frame overhead) at 1 Hz.
 
 | TX rate | CSI bytes/s | + STATS | Share of 92,160 B/s | Headroom |
@@ -140,6 +171,29 @@ One CSI frame is 149 bytes; STATS adds 74 bytes (66 + frame overhead) at 1 Hz.
 Sustained throughput of real CH340/CP2102 adapters is lower than the theoretical
 figure and is **NOT VERIFIED ON HARDWARE**; the bench checklist measures the
 achieved rate and loss at the configured rate.
+
+### 1.7 SCAN frame (0x04), variable length, on request only
+
+Sent only when the host writes the ASCII line `ATSCAN\n` to the RX port. The RX
+then pauses CSI, runs one scan (2-4 s, hopping channels), restores channel 6,
+re-enables CSI, and emits **one** frame carrying the whole result, so the backend
+never serves a half-finished scan.
+
+```
+0  2  count   uint16, access points in this scan (max 20)
+2  .. one entry per AP:
+     0  6  bssid      6 bytes
+     6  1  rssi       int8, dBm as measured by the ESP32 radio
+     7  1  channel    uint8
+     8  1  auth       uint8: 0 open, 1 wep, 2 wpa, 3 wpa2, 4 wpa/wpa2,
+                             5 enterprise, 6 wpa3, 7 wpa2/wpa3
+     9  1  ssid_len   uint8, 0 for a hidden SSID
+     10 n  ssid       UTF-8, n <= 32
+```
+
+Largest case: `2 + 20 * (10 + 32) = 842` bytes, inside `MAX_PAYLOAD`. A scan is a
+snapshot: an AP missing from the new frame is removed from the comparison, not
+retained. `auth` codes are `AUTH_MODE_NAMES` in `backend/contracts.py`.
 
 ---
 
@@ -195,15 +249,27 @@ Rules:
 
 ---
 
-## 3. WebSocket contract (`/ws`, ~2 Hz)
+## 3. WebSocket contract (`/ws`, `api.ws_hz` = 10 Hz default)
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 3,
   "ts": "2026-11-29T12:00:00.123Z",
   "mode": "B",
   "source": "live",
-  "link":     {"rssi": -47, "pps": 99.2, "loss_pct": 0.8, "channel": 6, "age_ms": 55},
+  "tx":       {"x": 0.5, "y": 0.5, "z": 1.2},
+  "link":     {"rssi": -47, "pps": 99.2, "loss_pct": 0.8, "channel": 6, "age_ms": 55,
+               "status": "OK", "rssi_median_2s": -47.0, "rssi_std_2s": 1.2,
+               "rssi_median_10s": -47.5, "rssi_std_10s": 1.4,
+               "csi_mean": 41.2, "csi_var": 18.5},
+  "survey":   {"grid": {"columns": 6, "rows": 5, "cell_size_m": 1.0, "cells": 30},
+               "cell": null, "cells": [], "measured": 0,
+               "recording": {"recording": false}, "last": null, "warning": null,
+               "method": "idw", "motion": {}, "thresholds": {"strong_dbm": -60,
+               "weak_below_dbm": -70},
+               "room": {"width_m": 6.0, "depth_m": 5.0, "height_m": 2.7,
+                        "grid_cell_m": 1.0}},
+  "analysis": null,
   "presence": {"present": true, "motion_score": 42},
   "activity": {"label": "walking", "status": "ok"},
   "position": {"x": 3.1, "y": 2.2, "zone": "C3", "confidence": 0.41, "experimental": true},
@@ -224,8 +290,11 @@ Rules:
 }
 ```
 
-* `schema_version` is `WS_SCHEMA_VERSION` (1). The schema test validates every
+* `schema_version` is `WS_SCHEMA_VERSION` (3). The schema test validates every
   frame the simulator emits against these keys and types.
+* `tx` and `survey.room` are **user input**, not measurements: one TX-RX link cannot
+  measure geometry. `survey.cells` holds only recorded cells; an unmeasured cell is
+  never given a value there. `survey.thresholds` is what the coverage classes use.
 * `mode` in `A|B|C`; `source` in `live|simulated|replay`. The dashboard shows the
   source badge from this field and never infers it.
 * `activity.status` is `ok | unavailable | low_confidence`; `label` is `null`
@@ -253,13 +322,72 @@ Rules:
 | GET | `/api/alerts` | security alerts, newest first |
 | GET | `/api/history` | recent presence / RSSI history for charts |
 | GET | `/api/health` | serial, model, scanner, uptime status |
+| POST | `/api/wifi/scan` | scan now: laptop adapter in a worker thread, `ATSCAN` to the RX; the ESP32 rows arrive as a SCAN frame |
 | GET | `/api/models` | supplied + trained model registry with compatibility status |
 | POST | `/api/calibrate/empty` | record the empty-room baseline for N seconds |
 | POST | `/api/mode` | switch mode A/B/C |
-| POST | `/api/survey/start` | begin recording the current cell |
-| POST | `/api/survey/stop` | fit the spatial model from the recorded cells |
+| GET/POST | `/api/room` | read or replace the room dimensions; changing them starts a new grid |
+| POST | `/api/tx` | `{"x", "y", "z"}` user-supplied transmitter position |
+| GET | `/api/survey` | survey state plus the current analysis |
+| POST | `/api/survey/cell` | `{"index": n}`; select the cell the receiver sits in |
+| POST | `/api/survey/record` | begin the recording window for the selected cell |
+| POST | `/api/survey/stop` | finish now; the validity rules still apply |
+| POST | `/api/survey/clear` | forget the in-memory map (SQLite rows stay for the report) |
+| POST | `/api/map/method` | `{"method": "idw|knn|extra_trees|gaussian_process"}` |
+| POST | `/api/analysis/thresholds` | `{"strong_dbm", "weak_below_dbm"}` editable coverage classes |
+| GET | `/api/analysis` | coverage, stability, model quality, path loss, motion |
+| GET | `/api/analysis/export.csv|json|md` | download the analysis built from measured cells |
+| POST | `/api/motion/calibrate` | start the empty-room CSI variance baseline |
 | POST | `/api/alerts/ack` | `{"id": "..."}`; marks one alert acknowledged |
 | POST | `/api/simulate/impairment` | `{"kind": "dropout|stale|loss_burst|none", "seconds": 4}`; simulated source only, so the degraded UI states can be checked on demand |
+
+### 4.1 Scan comparison (`aps[]`)
+
+Each row is one **BSSID**, never one SSID: several access points can share an SSID,
+and identical SSIDs do not prove the same physical AP.
+
+| Field | Meaning |
+|---|---|
+| `esp32`, `laptop` | whether that scanner listed this BSSID |
+| `match` | `match`, `esp32_only` or `laptop_only` |
+| `reason` | a sentence for a one-sided row: 5 GHz hardware limit, or scan timing |
+| `rssi_esp32` | dBm measured by the ESP32 |
+| `rssi_laptop` | dBm **estimated** from the Windows signal percentage |
+| `rssi` | best available value, for sorting and the security rules |
+
+The two RSSI columns are not interchangeable: Windows reports a percentage, mapped
+with `dBm = percent / 2 - 100`, while the ESP32 reports its own radio's dBm. Never
+subtract them or treat a laptop row as a calibrated ESP32 measurement. A 5 GHz
+network can only ever be `laptop_only`, because an ESP32-WROOM-32 radio is 2.4 GHz.
+
+### 4.2 AIRTRACE 2.0 routes
+
+| Method | Path | Body / meaning |
+|---|---|---|
+| GET | `/api/wifi/intelligence` | counts, channel distribution, congestion, duplicate SSIDs, hidden BSSIDs, strongest AP, per-AP stability, appearance events |
+| GET | `/api/signal` | raw and filtered RSSI/CSI, outlier count, bands, per-subcarrier amplitude, baseline comparison, phase stance |
+| GET | `/api/movement` | category, confidence, ratio, events, latency, history |
+| GET | `/api/ai` | active detector, model metadata and metrics, labelled dataset counts |
+| POST | `/api/ai/label` | `{"label": "empty|stable|possible_movement|movement|continuous_movement|multiple_events|unknown_disturbance", "notes"?}` |
+| POST | `/api/ai/train` | trains on the labelled windows, reports held-out metrics, saves model + sidecar |
+| DELETE | `/api/ai/model` | removes the trained model and returns to the rules |
+| GET | `/api/nodes` | registered nodes with status, heartbeat age, frames, loss, time offsets |
+| POST | `/api/nodes` | `{"node_id": "MAC", "role", "label"?, "port"?, "firmware"?}` |
+| DELETE | `/api/nodes/{node_id}` | removes a node registration (its history is untouched) |
+| POST | `/api/ingest` | `{"node_id", "seq", "rssi", "var_amp"?, "mean_amp"?, "ts"?, "channel"?, "signature"?}`; range-checked, replay-checked, HMAC when a key is configured |
+| GET | `/api/experiments` | templates and brief experiment rows |
+| POST | `/api/experiments` | `{"name", "kind": "A..G", "notes"?}` |
+| GET/DELETE | `/api/experiments/{id}` | detail with the last 50 observations, or delete (cascades observations) |
+| POST | `/api/experiments/{id}/start|stop` | status transitions |
+| POST | `/api/experiments/{id}/baseline` | stores the empty-room baseline from the motion calibration samples |
+| POST | `/api/experiments/{id}/observe` | `{"label", "metrics": {...}}`; the live prediction is stored in its own column |
+| GET | `/api/experiments/{id}/export.csv|json|md` | exports |
+| GET | `/api/data/summary` | row counts per table |
+| POST | `/api/data/delete` | `{"scope": "samples|cells|sessions|analysis|training|experiments|nodes|all", "confirm": true}` |
+| GET | `/api/diagnostics` | source, parser counters, storage counts, guard state, model state |
+
+Snapshot sections added in schema 3: `signal`, `movement`, `zones`, `wifi`, `nodes`,
+`experiments`, and `health.guard`. All schema-2 keys keep their meaning.
 
 ## 5. Coordinates
 

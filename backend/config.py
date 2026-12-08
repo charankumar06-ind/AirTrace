@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
@@ -23,18 +23,11 @@ class _Section(BaseModel):
 
 
 class RoomConfig(_Section):
+    """Default room used only until the user draws the real outline."""
+
     width_m: float = Field(gt=0)
     depth_m: float = Field(gt=0)
     height_m: float = Field(gt=0)
-    grid_cell_m: float = Field(gt=0)
-    zone_width_m: float = Field(gt=0)
-    zone_depth_m: float = Field(gt=0)
-
-    @model_validator(mode="after")
-    def _zones_fit_room(self) -> RoomConfig:
-        if self.zone_width_m > self.width_m or self.zone_depth_m > self.depth_m:
-            raise ValueError("zone size cannot exceed the room dimensions")
-        return self
 
 
 class PointConfig(_Section):
@@ -45,101 +38,27 @@ class PointConfig(_Section):
 
 class WifiConfig(_Section):
     channel: int = Field(ge=1, le=14)
-    bandwidth: Literal["HT20", "HT40"] = "HT20"
-    espnow_phymode: str = "WIFI_PHY_MODE_HT20"
-    espnow_rate: str = "WIFI_PHY_RATE_MCS0_LGI"
     tx_rate_hz: int = Field(ge=1, le=200)
-    tx_power_qdbm: int = Field(ge=8, le=84)
-
-    @model_validator(mode="after")
-    def _bandwidth_matches_phymode(self) -> WifiConfig:
-        expected = f"WIFI_PHY_MODE_{self.bandwidth}"
-        if self.bandwidth == "HT20" and self.espnow_phymode != expected:
-            raise ValueError(f"espnow_phymode must be {expected} for HT20")
-        return self
 
 
 class SerialConfig(_Section):
     port: str | None = None
     baud: int = Field(ge=9600, le=3_000_000)
-    frame_mode: Literal["binary", "text"] = "binary"
 
 
-class FeaturesConfig(_Section):
-    version: int = Field(ge=1)
-    window_packets: int = Field(ge=8, le=2000)
-    hop_packets: int = Field(ge=1, le=2000)
-    hampel_window: int = Field(ge=3, le=51)
-    hampel_sigma: float = Field(gt=0)
-    drop_null_subcarriers: bool = True
-    phase_sanitize: bool = False
+class WifiPanelConfig(_Section):
+    """The Wi-Fi networks tab: how often the OS list is re-read."""
 
-    @field_validator("hampel_window")
-    @classmethod
-    def _odd(cls, value: int) -> int:
-        if value % 2 == 0:
-            raise ValueError("hampel_window must be odd")
-        return value
-
-    @model_validator(mode="after")
-    def _hop_not_larger_than_window(self) -> FeaturesConfig:
-        if self.hop_packets > self.window_packets:
-            raise ValueError("hop_packets must be <= window_packets")
-        return self
-
-    @model_validator(mode="after")
-    def _matches_the_implemented_feature_version(self) -> FeaturesConfig:
-        """Feature v1 is defined in code; config may describe it but not change it."""
-        from backend import contracts
-        from backend import features as feature_module
-
-        if self.version != contracts.FEATURE_VERSION:
-            raise ValueError(
-                f"features.version {self.version} is not implemented; this build produces "
-                f"version {contracts.FEATURE_VERSION}"
-            )
-        if self.hampel_window != feature_module.HAMPEL_WINDOW:
-            raise ValueError(
-                f"hampel_window is fixed at {feature_module.HAMPEL_WINDOW} for feature "
-                f"version {self.version}; bump the feature version instead"
-            )
-        if abs(self.hampel_sigma - feature_module.HAMPEL_SIGMA) > 1e-9:
-            raise ValueError(
-                f"hampel_sigma is fixed at {feature_module.HAMPEL_SIGMA} for feature "
-                f"version {self.version}; bump the feature version instead"
-            )
-        if self.drop_null_subcarriers != feature_module.DROP_NULL:
-            raise ValueError(
-                "drop_null_subcarriers is part of feature version "
-                f"{self.version}; bump the feature version instead"
-            )
-        return self
-
-
-class PresenceConfig(_Section):
-    baseline_seconds: float = Field(gt=0)
-    onset_sigma: float = Field(gt=0)
-    release_sigma: float = Field(gt=0)
-    motion_full_scale: float = Field(gt=0)
-
-    @model_validator(mode="after")
-    def _hysteresis_order(self) -> PresenceConfig:
-        if self.release_sigma >= self.onset_sigma:
-            raise ValueError("release_sigma must be < onset_sigma")
-        return self
+    auto_scan_s: float = Field(ge=2, le=600)
 
 
 class SpatialConfig(_Section):
-    model: Literal["extra_trees", "idw", "knn", "gaussian_process"] = "extra_trees"
-    n_estimators: int = Field(ge=1)
-    random_state: int
-    k_neighbours: int = Field(ge=1)
-    idw_power: float = Field(gt=0)
+    """Interpolation tunables. The model is chosen automatically by LOO CV."""
 
-
-class InferenceConfig(_Section):
-    ema_alpha: float = Field(gt=0, le=1)
-    stale_after_ms: int = Field(gt=0)
+    random_state: int = 42
+    k_neighbours: int = Field(default=3, ge=1)
+    idw_power: float = Field(default=2.0, gt=0)
+    min_points_for_model: int = Field(default=8, ge=3)
 
 
 class ApiConfig(_Section):
@@ -148,21 +67,35 @@ class ApiConfig(_Section):
     ws_hz: float = Field(gt=0, le=20)
 
 
-class SecurityConfig(_Section):
-    scan_interval_s: float = Field(gt=0)
-    scanner: Literal["auto", "nmcli", "iw", "netsh"] = "auto"
-    rssi_jump_db: float = Field(gt=0)
-    rssi_history_len: int = Field(ge=2)
-    authorized_aps_path: str
+class SurveyConfig(_Section):
+    """Recording window, validity rules and the honest heatmap limits."""
+
+    record_seconds: float = Field(default=20.0, gt=1)
+    countdown_seconds: float = Field(default=5.0, ge=0, le=30)
+    discard_seconds: float = Field(default=2.0, ge=0)
+    min_samples: int = Field(default=20, ge=5)
+    max_loss_pct: float = Field(default=15.0, ge=0, le=100)
+    strong_dbm: float = Field(default=-60.0, lt=0)
+    weak_below_dbm: float = Field(default=-70.0, lt=0)
+    unstable_std_db: float = Field(default=6.0, gt=0)
+    rerecord_warn_db: float = Field(default=5.0, gt=0)
+    rx_height_m: float | None = Field(default=1.0, ge=0.0, le=10.0)
+    max_gap_m: float = Field(default=2.0, gt=0.1, le=20.0)
+    walk_bin_seconds: float = Field(default=1.0, ge=0.5, le=10.0)
+    walk_min_spacing_m: float = Field(default=0.4, ge=0.1, le=5.0)
+
+    @model_validator(mode="after")
+    def _window_and_thresholds(self) -> SurveyConfig:
+        if self.discard_seconds >= self.record_seconds:
+            raise ValueError("discard_seconds must be shorter than record_seconds")
+        if self.weak_below_dbm >= self.strong_dbm:
+            raise ValueError("weak_below_dbm must be below strong_dbm")
+        return self
 
 
 class PathsConfig(_Section):
-    models_supplied: str
-    models_trained: str
-    data_raw: str
-    data_sessions: str
-    data_streams: str
-    reports: str
+    reports: str = "reports"
+    database: str = "data/airtrace.db"
 
     def resolve(self, relative: str) -> Path:
         """Resolve a configured path against the project root."""
@@ -170,16 +103,8 @@ class PathsConfig(_Section):
         return path if path.is_absolute() else PROJECT_ROOT / path
 
 
-class ScenarioConfig(_Section):
-    """Scripted demo timeline, in seconds from stream start."""
-
-    empty_s: float = Field(gt=0)
-    occupied_s: float = Field(gt=0)
-    evil_twin_at_s: float = Field(gt=0)
-
-
 class ImpairmentConfig(_Section):
-    """Deliberate simulator faults, so the UI's degraded states are real."""
+    """Deliberate simulator faults, so degraded UI states are exercised."""
 
     rssi_noise_db: float = Field(ge=0)
     loss_burst_every_s: float = Field(gt=0)
@@ -189,49 +114,40 @@ class ImpairmentConfig(_Section):
     dropout_seconds: float = Field(ge=0)
     stale_at_s: float = Field(ge=0)
     stale_seconds: float = Field(ge=0)
+    base_loss_pct: float = Field(default=1.0, ge=0, le=50)
 
 
 class SimulatorConfig(_Section):
     seed: int
-    evil_twin: bool
-    motion_cycle_s: float = Field(gt=0)
-    scenario: ScenarioConfig
     impairments: ImpairmentConfig
 
 
 class AppConfig(_Section):
     room: RoomConfig
     tx: PointConfig
-    rx: PointConfig
     wifi: WifiConfig
     serial: SerialConfig
-    features: FeaturesConfig
-    presence: PresenceConfig
+    survey: SurveyConfig
     spatial: SpatialConfig
-    inference: InferenceConfig
     api: ApiConfig
-    security: SecurityConfig
+    wifi_panel: WifiPanelConfig
     paths: PathsConfig
     simulator: SimulatorConfig
+    source: Literal["live", "simulated"] = "live"
 
     @model_validator(mode="after")
     def _points_inside_room(self) -> AppConfig:
-        for name, point in (("tx", self.tx), ("rx", self.rx)):
-            if not (0 <= point.x <= self.room.width_m):
-                raise ValueError(f"{name}.x outside room width")
-            if not (0 <= point.y <= self.room.depth_m):
-                raise ValueError(f"{name}.y outside room depth")
-            if not (0 <= point.z <= self.room.height_m):
-                raise ValueError(f"{name}.z outside room height")
+        if not (0 <= self.tx.x <= self.room.width_m):
+            raise ValueError("tx.x outside room width")
+        if not (0 <= self.tx.y <= self.room.depth_m):
+            raise ValueError("tx.y outside room depth")
+        if not (0 <= self.tx.z <= self.room.height_m):
+            raise ValueError("tx.z outside room height")
         return self
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
-    """Load and validate ``config.yaml``.
-
-    Raises ``FileNotFoundError`` or ``pydantic.ValidationError``; callers must not
-    fall back to silent defaults.
-    """
+    """Load and validate ``config.yaml``."""
     config_path = Path(path) if path is not None else CONFIG_PATH
     with config_path.open("r", encoding="utf-8") as handle:
         raw = yaml.safe_load(handle)

@@ -1,73 +1,141 @@
 # AirTrace
 
-Intelligent wireless environment mapping and security analysis for an indoor room,
-built on two ESP32 DevKit V1 boards, a Raspberry Pi 4B and a static three.js
-dashboard. It runs entirely offline on a local network.
+Live indoor signal map for two ESP32 boards (ESP-NOW RSSI) plus a passive Wi-Fi network monitor on the host computer. Python (FastAPI + pyserial + scikit-learn), SQLite, and a static HTML5/Canvas dashboard with no build step. It works offline on a local network.
 
-AirTrace measures a Wi-Fi link with ESP-NOW plus Channel State Information (CSI),
-then:
+You stand where you want to measure, click that place on the room plan, and record. AirTrace stores the median signal at that **point** and interpolates a smooth heatmap over the room outline. There is no grid to walk and no cell to classify.
 
-* **Mode A - coverage mapping (primary):** move the receiver over a grid, fit a
-  spatial model of signal and link quality, predict a full-room heatmap including
-  unmeasured cells, with an uncertainty map and a dead-zone list.
-* **Mode B - live sensing:** with the link fixed, detect presence and motion from
-  temporal CSI variation using an empty-room baseline (no training required).
-* **Mode C - zone localization (experimental):** fingerprint CSI+RSSI to a coarse
-  zone, evaluated with a session-grouped split and reported honestly.
+## The five steps
 
-What AirTrace does **not** do: direction or angle of arrival. A single antenna
-cannot measure angle, so position comes from fingerprinting, never from bearing.
+The app has **two tabs** — `Map` and `Wi-Fi networks` — and the Map tab is one guided workflow:
 
-## Layout
+1. **Connect** — `Scan devices` finds the RX board on USB serial (`Receiver found on COM4 · channel 6 · fw 1.0.0`). If more than one transmitter is heard you pick which one; with one it is chosen for you. Live RSSI and packets/s are shown big. This step is done when the receiver is found and the transmitter is heard.
+2. **Room** — `Rectangle` (type width × depth) or `Trace a sketch` (upload a photo/scan, click two points and type their real distance, then click the outline and add obstacles). `More ways…` holds the L/U/T presets. Room quality is a plain-text note, for example `scale from one 3.20 m reference, ±2 %`.
+3. **Transmitter** — click the map where the transmitter sits (or type x, y). Keep it fixed for the whole survey.
+4. **Survey** — stand where you will measure, click that spot on the map, then press **Record 30 s**. Quick (15 s) and Careful (60 s) are in Advanced. The first 2 s are discarded. A point is refused if it has fewer than 20 samples or more than 15 % loss; it is kept with a warning if the reading is unstable. Re-recording an existing point shows `previous −52 dBm → new −55 dBm (Δ 3 dB)` and warns above 5 dB. Moving a recorded point is not possible — delete and record again, so a stored value always matches its place.
+5. **Results** — coverage of the room **area** as strong (≥ −60 dBm), fair (−60 … −70) and weak (< −70), plus unknown area; connected weak zones with their area and location; the model comparison table with the chosen model marked; `Heatmap PNG` and `Points CSV`.
 
-| Path | Contents |
-|---|---|
-| `backend/` | parser, features, models, inference, security, API |
-| `dashboard/` | static three.js dashboard, vendored and pinned, no build step |
-| `firmware/tx`, `firmware/rx` | ESP-IDF v5.5.6 projects, target `esp32` |
-| `tools/` | model inspection, collection, training, evaluation, replay |
-| `models/supplied/` | benchmark prototypes (public datasets), pinned by checksum |
-| `models/trained/` | models trained on this room's data, each with a JSON sidecar |
-| `docs/` | contracts, model contracts, setup, architecture, demo, limitations |
-| `reports/` | generated metrics and dashboard screenshots |
-| `legacy/` | the earlier prototype, archived and excluded from the build |
+The stepper never blocks navigation, but the right panel always shows the current step's one primary action first.
 
-## Quickstart
+### Survey tips (also in the app under `Tips`)
 
-```bash
-py -3.12 -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt
-python tasks.py test
-python tasks.py inspect-models
-python tasks.py run-sim          # then open http://127.0.0.1:8000
+* Keep the receiver height and antenna direction the same at every point.
+* Do not walk or move during a recording.
+* Stay out of the straight line between receiver and transmitter; the body and the line itself change the reading.
+* 2.4 GHz has a wavelength of about 12 cm, so small differences between nearby points are normal.
+* Aim for at least 12 points; the heatmap needs 3 and the coverage numbers need 8.
+
+## What the heatmap means — and does not
+
+* RSSI is a property of a **place**. Each recording is one point `{x, y, median, std, samples, loss, height, time}`.
+* The raster covers the room's bounding box and is clipped to the outline minus obstacles. Values are `null` farther than `max_gap` (default 2.0 m) from the nearest point, and those areas are left uncoloured rather than guessed.
+* Confidence is 1 at a measured point, falls linearly to 0 at `max_gap`, and is reduced outside the convex hull of the points. On the map it is drawn as fading opacity.
+* With fewer than 8 points the map uses IDW and says so. From 8 points up, mean baseline, IDW, k-NN (k = 3) and a Gaussian process are compared by leave-one-out RMSE and the best model is used; its LOO RMSE is the `± dB` shown when you hover.
+* Fewer than 3 points: no heatmap, only the point markers. Points almost in a line: the map asks for points elsewhere in the room.
+
+## Install and run
+
+### Windows
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+
+# Run with real ESP32 hardware over USB serial:
+.venv\Scripts\python -m backend.main
+
+# Run with the built-in serial simulator (always labelled SIMULATED):
+.venv\Scripts\python -m backend.main --simulate
 ```
 
-![AirTrace dashboard running on simulated data](reports/dashboard_m2.png)
+Open `http://127.0.0.1:8000`. The simulator follows the pin/the active recording position, so the map changes as you click around.
 
-The screenshot is the M2 dashboard on simulated CSI: to-scale room, floor
-heatmap with measured-cell dots, link and presence panels, CSI waterfall, AP
-table and security alerts, with the SIMULATED badge visible at all times.
+> On Python 3.12 (`py -3.12 -m venv .venv`) every pin in `requirements.txt` installs directly. On newer Python versions, install without the strict `==` pins if a wheel is missing.
 
-On the Pi, use `.venv/bin/python` and `python3.12`. Full instructions, including
-the ESP-IDF pin, serial permissions and the offline dashboard policy, are in
-`docs/SETUP.md`.
+### Raspberry Pi (Raspberry Pi OS 64-bit)
 
-## Documents
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 
-* `docs/CONTRACTS.md` - serial framing, CSI layout, feature version, WebSocket
-  and REST contracts, coordinates, config keys.
-* `docs/MODEL_CONTRACTS.md` - what each supplied artifact expects and whether an
-  ESP32 can produce it.
-* `docs/SETUP.md` - environment, toolchain, permissions, offline policy.
-* `docs/DATA_DAYS.md` - the two-day capture plan, the sealed-day rule and what each
-  result may claim.
-* `docs/ARCHITECTURE.md` - data flow, module boundaries, design decisions.
-* `docs/KNOWN_LIMITATIONS.md` - every gap and every unverified item.
+# Serial access once (log out and back in afterwards):
+sudo usermod -aG dialout "$USER"
 
-## Honesty policy
+.venv/bin/python -m backend.main          # live
+.venv/bin/python -m backend.main --simulate
+```
 
-Supplied models are benchmark prototypes trained on public datasets; they are
-reference material, not this room's system. Anything needing hardware is marked
-**NOT VERIFIED ON HARDWARE** until it is run on the bench. No accuracy figure,
-packet rate or loss percentage in this repository is estimated: they come from
-`reports/` or they are absent.
+`python tasks.py test`, `python tasks.py lint`, `python tasks.py run` and `python tasks.py run-sim` do the same things.
+
+## Data model and endpoints
+
+SQLite `data/airtrace.db`:
+
+* `survey_points` — one row per recording: `id, source, x, y, median_dbm, std_db, samples, loss_pct, rx_height_m, tx_mac, ts, timestamp, duration_s, note, migrated`.
+* `settings` — the room plan (`room_v6`), transmitter (`tx_v6`), thresholds, survey settings and the one-shot migration flag.
+* The old v5 tables (`cell_measurements`, `cell_layout`) are **kept, never deleted, and no longer read or written**. On first start each saved cell becomes a point at its centre, marked `migrated = 1` (a `data/airtrace.db.bak` copy should be made before upgrading, and the app makes none for you).
+
+REST (all bodies Pydantic-validated): `GET/PUT /api/room`, `POST /api/room/preset`, `POST /api/room/sketch`, `GET /api/room/sketch/{id}`, `PUT /api/tx`, `GET /api/points`, `POST /api/points/record`, `POST /api/points/cancel`, `PATCH|DELETE /api/points/{id}`, `POST /api/points/clear`, `GET /api/points/suggest`, `GET /api/heatmap?res=`, `GET /api/analysis`, `GET /api/export/png`, `GET /api/export/csv`, `POST /api/settings`, `POST /api/settings/thresholds/reset`, plus the device, Wi-Fi, simulator and version routes. The dashboard reads one WebSocket (`/ws`, 10 Hz, schema 7).
+
+CSV columns: `id, x_m, y_m, median_dbm, std_db, samples, loss_pct, rx_height_m, tx_mac, timestamp`, preceded by comment lines with the room size, transmitter position and room quality note. The PNG is rendered from the data (not a screenshot) and carries the room outline, heatmap, points with values, transmitter, legend with units, scale bar, date, room size, point count, model, RX height, thresholds and quality note.
+
+## Settings
+
+Tunables live in [`config.yaml`](config.yaml); edits made in the UI's Advanced drawer are stored in SQLite.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `serial.port` | `null` | Serial port (`null` = auto-detect via `HELLO,RX`) |
+| `serial.baud` | `115200` | UART baud rate |
+| `room.width_m`, `depth_m` | `6.0, 5.0` | Room used only until you draw the real outline |
+| `tx.x`, `y`, `z` | `0.5, 0.5, 1.2` | Starting transmitter position (step 3 moves it) |
+| `survey.record_seconds` | `30` | Recording length; Quick 15 / Standard 30 / Careful 60 |
+| `survey.min_samples`, `max_loss_pct` | `20`, `15` | A point below these is refused, with the reason |
+| `survey.unstable_std_db`, `rerecord_warn_db` | `6`, `5` | Warn (without refusing) above these |
+| `survey.strong_dbm`, `weak_below_dbm` | `-60`, `-70` | Coverage thresholds |
+| `survey.max_gap_m` | `2.0` | No estimate farther than this from a recorded point |
+| `spatial.min_points_for_model` | `8` | Below this: IDW only and no coverage numbers |
+| `wifi_panel.auto_scan_s` | `10` | Passive Wi-Fi scan interval |
+
+## Serial line contract
+
+Both ESP32 boards use UART at **115200 baud**, ASCII, newline-terminated:
+
+```text
+HELLO,<RX|TX>,<id>,<mac>,<channel>,<baud>,<fw>   # boot, every 5 s from TX, and on '?'
+P,<seq>,<rssi_dbm>,<tx_ms>,<rx_ms>,<src_mac>      # one per AirTrace packet (used for the map)
+C,<rx_ms>,<rssi>,<csi_len>,<src_mac>              # CSI summary (ignored for the map, counted in Diagnostics)
+S,RX,<rx_ms>,<packets>,<csi>,<foreign>,<dropped>  # RX status every 5 s
+```
+
+Malformed lines are skipped and counted, never fatal. Freshness uses arrival time: after 2 s without a `P` line the status chip shows `No data` and every value becomes `—`. The ESP-NOW channel comes strictly from the RX `HELLO` line.
+
+## Wi-Fi networks tab
+
+A passive scan of what the computer sees (it never connects, injects frames or captures traffic): SSID/BSSID/channel list, 2.4 GHz channel occupancy with the ESP-NOW channel marked, overlap warnings, `My networks` persistence and alerts. On Windows 11 `netsh` needs Location permission and the tab says so instead of showing an empty list.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| **No COM port / no receiver found** | Use a USB **data** cable (not charge-only), install the CP210x or CH340 driver, click `Scan devices`. On Linux/Pi add your user to `dialout`. |
+| **Port busy / access denied** | Another program holds the port — most often the **Arduino Serial Monitor**. Close it and scan again. |
+| **No data (—) after 2 s** | No `P` lines from the selected transmitter: check TX power, that both boards are on the same channel, and the baud rate. The Diagnostics drawer shows the raw lines and malformed count. |
+| **Channel mismatch** | The channel comes from the RX `HELLO` line. Flash or configure the TX with the same channel; the Wi-Fi tab marks the ESP-NOW channel on the occupancy strip. |
+| **Outline refused: "needs at least 3 corners" / "crosses itself"** | A polygon needs three or more corners in perimeter order. Drag the crossed corner back, or redraw. |
+| **Heatmap says "Record at least 3 points"** | No interpolation is possible with fewer than three places. Click the map and record. |
+| **Heatmap says "Points are almost in a line"** | All points sit on one line, so a 2-D estimate would be invented. Add points elsewhere in the room; `Take me to the next spot` suggests where. |
+| **Results say "Need at least 8 points"** | Model comparison and coverage percentages start at 8 points (`spatial.min_points_for_model`). |
+| **A recording is refused** | Too few samples or too much loss — the panel states which and the limit. Stand still, keep the antenna orientation, record again. |
+| **Windows Wi-Fi scan empty** | Turn on Settings → Privacy & security → Location and allow desktop apps, then rescan. |
+
+## Tests and honesty note
+
+* `python -m pytest` covers the line parser, device table, serial reconnect, the 2 s `NO DATA` rule, the v6 point recorder (discard window, refusals, warnings, re-record delta), point-in-polygon/obstacle clipping, IDW/k-NN/GP hand values, leave-one-out selection, `max_gap` nulls and confidence falloff, maximin next-point choice, migration from v5 cells, the REST endpoints and the CSV/PNG contracts.
+* **Hardware disclaimer:** no real ESP32 TX/RX boards and no real room were available. Everything above was exercised in the simulator and in unit tests; physical accuracy is unverified. Check it in your own room (see below).
+
+## Must test in the real room
+
+1. Draw the real room (sketch or measured rectangle) and place the real transmitter.
+2. Record at least 12 points spread over the room, with the same receiver height and antenna direction.
+3. Re-record 3 of them and read the `previous → new (Δ dB)` message.
+4. Once the heatmap exists, measure 2 extra points and compare the estimate under the cursor with what you record there.

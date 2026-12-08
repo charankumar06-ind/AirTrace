@@ -1,0 +1,287 @@
+"""Parser for the AirTrace ASCII serial line contract.
+
+Lines are ASCII, comma separated, newline terminated (``\\r`` tolerated):
+
+``HELLO,<RX|TX>,<id>,<mac>,<channel>,<baud>,<fw>``
+    Identity, at boot, periodically, and in reply to ``?``.
+
+``P,<seq>,<rssi_dbm>,<tx_ms>,<rx_ms>,<src_mac>``
+    One ESP-NOW packet. ``seq`` is the transmitter's sequence number, ``tx_ms`` and
+    ``rx_ms`` are each board's own millisecond clock (never subtracted).
+
+``S,RX,<rx_ms>,<packets>,<foreign>,<dropped>``
+    The receiver's own counters, including foreign ESP-NOW packets.
+
+``C,...``
+    CSI summary lines from legacy sketches: silently ignored and counted as
+    ``ignored`` in DEBUG.
+
+The parser never raises from ``feed()``: malformed lines and binary noise are
+counted and skipped; boot-ROM / banner text is ignored.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+from backend.contracts import RSSI_MAX_DBM, RSSI_MIN_DBM
+
+MAX_SEQ = 2**32 - 1
+MAX_MS = 2**32 - 1
+
+
+def normalise_mac(value: str) -> str:
+    """``8C:94:DF:6D:A2:20`` or ``8c94df6da220`` -> ``8c:94:df:6d:a2:20``.
+
+    Raises ``ValueError`` for anything that is not twelve hex characters.
+    """
+    compact = value.strip().lower().replace(":", "").replace("-", "")
+    if len(compact) != 12 or any(character not in "0123456789abcdef" for character in compact):
+        raise ValueError("MAC must be twelve hex characters")
+    return ":".join(compact[index : index + 2] for index in range(0, 12, 2))
+
+
+@dataclass(frozen=True, slots=True)
+class LinkSummary:
+    seq: int
+    rssi: int
+    tx_ms: int
+    rx_ms: int
+    src_mac: str
+    tx_id: str | None = None
+    source: str = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class HelloLine:
+    """Identity record; ``role`` is RX or TX and ``mac`` is the stable id."""
+
+    role: str
+    identifier: str
+    mac: str
+    channel: int
+    baud: int
+    firmware: str
+    source: str = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceStatsLine:
+    """The receiver's own counters; ``foreign`` is other ESP-NOW traffic."""
+
+    rx_ms: int
+    packets: int
+    foreign: int
+    queue_dropped: int
+    source: str = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class TxStatsLine:
+    """Optional TX USB counters: S,TX,<ms>,<sent_ok>,<failed>,<seq>."""
+
+    tx_ms: int
+    sent_ok: int
+    failed: int
+    seq: int
+    source: str = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class ErrorLine:
+    """Hardware error line: ERR,<RX|TX>,<what>."""
+
+    role: str
+    message: str
+    source: str = "live"
+
+
+Line = LinkSummary | HelloLine | DeviceStatsLine | TxStatsLine | ErrorLine
+
+
+@dataclass
+class LineStats:
+    lines: int = 0
+    link: int = 0
+    hello: int = 0
+    device_stats: int = 0
+    malformed: int = 0
+    ignored: int = 0
+    c_lines: int = 0
+    last_error: str | None = None
+
+    @property
+    def parsed(self) -> int:
+        return self.link + self.hello + self.device_stats
+
+
+def _integer(value: str, low: int, high: int) -> int:
+    stripped = value.strip()
+    if not stripped or (stripped[0] not in "+-" and not stripped[0].isdigit()):
+        raise ValueError(f"not an integer: {value!r}")
+    number = int(stripped)
+    if not low <= number <= high:
+        raise ValueError(f"{number} out of range [{low}, {high}]")
+    return number
+
+
+def _has_binary_noise(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if (code == 0xFFFD or code < 0x20 or code >= 0x7F) and ch not in ("\t", "\r", "\n"):
+            return True
+    return False
+
+
+def parse_line(text: str) -> Line | None:
+    """Parse one line; ``None`` means the line is ignored (banner, blank, or ``C,``).
+
+    Raises ``ValueError`` for malformed record-shaped lines or binary noise.
+    """
+    cleaned = text.rstrip("\r\n")
+    if _has_binary_noise(cleaned):
+        raise ValueError("binary noise in line")
+
+    line = cleaned.strip()
+    if not line:
+        return None
+
+    # C, lines are silently ignored (counted as ignored in DEBUG).
+    if line.startswith("C,"):
+        return None
+
+    if line.startswith("HELLO,"):
+        fields = [part.strip() for part in line.split(",")]
+        if len(fields) != 7:
+            raise ValueError("HELLO needs 7 fields")
+        role = fields[1].upper()
+        if role not in ("RX", "TX"):
+            raise ValueError("HELLO role must be RX or TX")
+        identifier = fields[2]
+        if not identifier:
+            raise ValueError("HELLO needs an id")
+        firmware = fields[6]
+        if not firmware or len(firmware) > 32:
+            raise ValueError("HELLO firmware missing or too long")
+        return HelloLine(
+            role=role,
+            identifier=identifier,
+            mac=normalise_mac(fields[3]),
+            channel=_integer(fields[4], 1, 14),
+            baud=_integer(fields[5], 9600, 3_000_000),
+            firmware=firmware,
+        )
+
+    if line.startswith("P,"):
+        fields = [part.strip() for part in line.split(",")]
+        if len(fields) not in (6, 7):
+            raise ValueError("P needs 6 fields: P,<seq>,<rssi_dbm>,<tx_ms>,<rx_ms>,<src_mac>")
+        src_mac = normalise_mac(fields[5])
+        tx_id = (fields[6] or None) if len(fields) == 7 else None
+        return LinkSummary(
+            seq=_integer(fields[1], 0, MAX_SEQ),
+            rssi=_integer(fields[2], RSSI_MIN_DBM, RSSI_MAX_DBM),
+            tx_ms=_integer(fields[3], 0, MAX_MS),
+            rx_ms=_integer(fields[4], 0, MAX_MS),
+            src_mac=src_mac,
+            tx_id=tx_id,
+        )
+
+    if line.startswith("S,"):
+        fields = [part.strip() for part in line.split(",")]
+        if len(fields) == 6 and fields[1].upper() == "RX":
+            return DeviceStatsLine(
+                rx_ms=_integer(fields[2], 0, MAX_MS),
+                packets=_integer(fields[3], 0, MAX_SEQ),
+                foreign=_integer(fields[4], 0, MAX_SEQ),
+                queue_dropped=_integer(fields[5], 0, MAX_SEQ),
+            )
+        if len(fields) == 7 and fields[1].upper() == "RX":
+            # Tolerate 7-field S,RX,<rx_ms>,<packets>,<csi>,<foreign>,<dropped>
+            return DeviceStatsLine(
+                rx_ms=_integer(fields[2], 0, MAX_MS),
+                packets=_integer(fields[3], 0, MAX_SEQ),
+                foreign=_integer(fields[5], 0, MAX_SEQ),
+                queue_dropped=_integer(fields[6], 0, MAX_SEQ),
+            )
+        if len(fields) == 6 and fields[1].upper() == "TX":
+            return TxStatsLine(
+                tx_ms=_integer(fields[2], 0, MAX_MS),
+                sent_ok=_integer(fields[3], 0, MAX_SEQ),
+                failed=_integer(fields[4], 0, MAX_SEQ),
+                seq=_integer(fields[5], 0, MAX_SEQ),
+            )
+        raise ValueError("S needs S,RX,... or S,TX,<ms>,<sent_ok>,<failed>,<seq>")
+
+    if line.startswith("ERR,"):
+        fields = [part.strip() for part in line.split(",", 2)]
+        if len(fields) != 3 or fields[1].upper() not in ("RX", "TX") or not fields[2]:
+            raise ValueError("ERR needs 3 fields: ERR,<RX|TX>,<what>")
+        return ErrorLine(role=fields[1].upper(), message=fields[2])
+
+    # Boot-ROM / banner / debug comment lines are ignored cleanly.
+    return None
+
+
+class LineParser:
+    """Incremental, resynchronising line parser for a serial stream."""
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self.stats = LineStats()
+        #: The last raw lines, including rejected/ignored ones, for the DEBUG card.
+        self.recent: deque[tuple[str, str]] = deque(maxlen=20)
+
+    def feed(self, data: bytes) -> list[Line]:
+        self._buffer.extend(data)
+        out: list[Line] = []
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline < 0:
+                if len(self._buffer) > 8192:
+                    del self._buffer[:-1024]
+                return out
+            raw_bytes = bytes(self._buffer[:newline]).rstrip(b"\r")
+            del self._buffer[: newline + 1]
+            raw_line = raw_bytes.decode("ascii", errors="replace")
+            self.stats.lines += 1
+            try:
+                parsed = parse_line(raw_line)
+            except (ValueError, TypeError) as error:
+                self.stats.malformed += 1
+                self.stats.last_error = f"{error}: {raw_line[:80]}"
+                self.recent.append(("malformed", raw_line[:160]))
+                continue
+            if parsed is None:
+                self.stats.ignored += 1
+                if raw_line.strip().startswith("C,"):
+                    self.stats.c_lines += 1
+                self.recent.append(("ignored", raw_line[:160]))
+                continue
+            self.recent.append(("ok", raw_line[:160]))
+            if isinstance(parsed, LinkSummary):
+                self.stats.link += 1
+            elif isinstance(parsed, HelloLine):
+                self.stats.hello += 1
+            elif isinstance(parsed, (DeviceStatsLine, TxStatsLine)):
+                self.stats.device_stats += 1
+            out.append(parsed)
+        return out
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+
+__all__ = [
+    "DeviceStatsLine",
+    "ErrorLine",
+    "HelloLine",
+    "Line",
+    "LineParser",
+    "LineStats",
+    "LinkSummary",
+    "TxStatsLine",
+    "normalise_mac",
+    "parse_line",
+]

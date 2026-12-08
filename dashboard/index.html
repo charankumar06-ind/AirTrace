@@ -1,143 +1,526 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>AirTrace</title>
-    <link rel="stylesheet" href="./css/style.css" />
-    <script type="importmap">
-      {
-        "imports": {
-          "three": "./vendor/three/three.module.js"
-        }
-      }
-    </script>
-  </head>
-  <body>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-name">AirTrace</span>
-        <span class="brand-sub">wireless environment mapping</span>
-      </div>
-      <div class="controls">
-        <div class="mode-switch" role="group" aria-label="Operating mode">
-          <button type="button" data-mode="A" class="mode-btn" aria-pressed="false">A · map</button>
-          <button type="button" data-mode="B" class="mode-btn" aria-pressed="false">B · sense</button>
-          <button type="button" data-mode="C" class="mode-btn" aria-pressed="false">C · locate</button>
-        </div>
-        <span id="source-badge" class="badge badge-unknown">…</span>
-        <button type="button" id="axes-toggle" class="ghost-btn" aria-pressed="false">Axes</button>
-        <button type="button" id="confidence-toggle" class="ghost-btn" aria-pressed="false">
-          Confidence
-        </button>
-      </div>
-    </header>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AirTrace — room signal map</title>
+<script>(function(){var t=localStorage.getItem('airtrace-theme')||'dark';document.documentElement.dataset.theme=t;})()</script>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
 
-    <main>
-      <section id="viewport" aria-label="3D room view">
-        <canvas id="scene"></canvas>
-        <div id="webgl-error" class="fatal" hidden>
-          <h2>WebGL is unavailable</h2>
-          <p>
-            This browser could not create a WebGL context, so the 3D room cannot be drawn. The
-            panels on the right keep working. Try enabling hardware acceleration, or open the
-            dashboard in another browser.
-          </p>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span>AirTrace</span>
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button class="tab is-active" id="tab-map" role="tab" aria-selected="true" data-view="map">Map</button>
+    <button class="tab" id="tab-wifi" role="tab" aria-selected="false" data-view="wifi">Wi-Fi networks</button>
+  </nav>
+
+  <div class="mode-switch" id="mode-switch" role="group" aria-label="Signal source mode">
+    <button class="mode-btn" id="mode-simulated" data-mode="simulated">Simulated</button>
+    <button class="mode-btn" id="mode-hardware" data-mode="hardware">Hardware Detect</button>
+  </div>
+
+  <button class="icon-btn" id="theme-toggle" title="Toggle theme" aria-label="Toggle theme">◐</button>
+
+  <div class="status-wrap">
+    <button class="status-chip" id="status-chip" aria-expanded="false" aria-controls="status-detail">
+      <span class="status-dot" id="status-dot"></span>
+      <span id="status-label">Connecting…</span>
+    </button>
+    <div class="popover status-detail" id="status-detail" hidden>
+      <div class="popover-row"><span>Receiver</span><strong id="sd-port">—</strong></div>
+      <div class="popover-row"><span>Channel</span><strong id="sd-channel">—</strong></div>
+      <div class="popover-row"><span>Packets/s</span><strong id="sd-pps">—</strong></div>
+      <div class="popover-row"><span>Loss</span><strong id="sd-loss">—</strong></div>
+      <div class="popover-row"><span>Current RSSI</span><strong id="sd-rssi">—</strong></div>
+      <div class="popover-row"><span>Transmitter</span><strong id="sd-tx">—</strong></div>
+      <p class="popover-note" id="sd-note"></p>
+    </div>
+    <p class="muted small" id="no-wifi-signal" hidden>No Wi-Fi signal found — check the Wi-Fi networks tab or ensure the ESP32 boards are powered.</p>
+  </div>
+</header>
+
+<main class="layout" id="view-map">
+
+  <ol class="stepper" id="stepper" aria-label="Survey steps">
+    <li><button data-step="1"><span class="step-num">1</span><span class="step-label">Connect</span></button></li>
+    <li><button data-step="2"><span class="step-num">2</span><span class="step-label">Room</span></button></li>
+    <li><button data-step="3"><span class="step-num">3</span><span class="step-label">Transmitter</span></button></li>
+    <li><button data-step="4"><span class="step-num">4</span><span class="step-label">Survey</span></button></li>
+    <li><button data-step="5"><span class="step-num">5</span><span class="step-label">Results</span></button></li>
+  </ol>
+
+  <section class="map-column">
+    <div class="map-view-toggle">
+      <div class="map-view-pills">
+        <button class="choice is-active" id="view-2d">2D Heatmap</button>
+        <button class="choice" id="view-3d">3D Terrain</button>
+      </div>
+      <div class="map-toolbar-right">
+        <div class="map-tools">
+          <button class="icon-btn" id="map-fit" title="Fit room to the window">Fit</button>
+          <button class="icon-btn" id="map-zoom-out" title="Zoom out">−</button>
+          <button class="icon-btn" id="map-zoom-in" title="Zoom in">+</button>
+          <button class="icon-btn" id="map-reset" title="Reset the view">Reset view</button>
         </div>
-        <div id="overlay-stale" class="overlay" hidden>
-          <strong>Stale data</strong>
-          <span id="stale-detail">no frames from the receiver</span>
+        <div class="map-badge" id="sim-badge" hidden>SIMULATED</div>
+      </div>
+    </div>
+    <div class="map-wrap" id="map-wrap">
+      <canvas id="map-canvas" aria-label="Room plan with signal heatmap"></canvas>
+      <canvas id="map-3d-canvas" hidden aria-label="3D signal view"></canvas>
+
+      <div class="map-hint" id="map-hint" hidden></div>
+
+      <div class="map-empty" id="map-empty">
+        <h3>Draw the room to begin</h3>
+        <p>Open step 2 and choose a rectangle or trace a sketch. The map is where you place the transmitter and click each measuring spot.</p>
+      </div>
+
+      <div class="hover-tip" id="hover-tip" hidden></div>
+
+      <div class="map-countdown" id="map-countdown" hidden>
+        <div>
+          <div class="map-countdown-number" id="map-countdown-number">5</div>
+          <div class="map-countdown-label" id="map-countdown-label">Hold still — recording starts…</div>
         </div>
-        <div id="overlay-disconnected" class="overlay overlay-alarm" hidden>
-          <strong>Disconnected</strong>
-          <span>retrying the stream…</span>
+      </div>
+    </div>
+    <div class="map-footer">
+      <div class="map-legend" id="map-legend">
+        <div class="legend-gradient" id="legend-gradient"></div>
+        <div class="legend-ticks">
+          <span>−90</span><span>−80</span><span>−70</span><span>−60</span><span>−50</span><span>−35 dBm</span>
         </div>
-        <div class="legend">
-          <div class="legend-title" id="legend-title">RSSI</div>
-          <canvas id="legend-bar" width="180" height="10"></canvas>
-          <div class="legend-scale"><span id="legend-min">-90</span><span id="legend-max">-40</span></div>
-          <div class="legend-note">predicted cells are shaded; dots are measured</div>
+        <div class="legend-note" id="legend-note">fixed scale</div>
+      </div>
+      <div class="map-scale" id="map-scale" hidden>
+        <span class="scale-bar"></span><span class="scale-label" id="scale-label"></span>
+      </div>
+    </div>
+  </section>
+
+  <aside class="panel" aria-live="polite">
+    <div class="panel-head">
+      <span class="panel-kicker" id="panel-kicker">Step 1</span>
+      <h2 id="panel-title">Connect</h2>
+      <p class="panel-sub" id="panel-sub"></p>
+    </div>
+
+    <div class="panel-body" id="panel-body">
+
+      <!-- Step 1 -->
+      <section class="step" data-step="1">
+        <div class="live-readout">
+          <div>
+            <span class="readout-label">Live RSSI</span>
+            <strong class="readout-value" id="live-rssi">—</strong>
+          </div>
+          <div>
+            <span class="readout-label">Packets/s</span>
+            <strong class="readout-value" id="live-pps">—</strong>
+          </div>
+          <div>
+            <span class="readout-label">TX-RX Distance</span>
+            <strong class="readout-value" id="tx-rx-distance">—</strong>
+          </div>
+          <div>
+            <span class="readout-label">Packet Accuracy</span>
+            <strong class="readout-value" id="packet-accuracy">—</strong>
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-block" id="scan-devices">Scan devices</button>
+        <p class="status-line" id="scan-result">Not scanned yet.</p>
+
+        <div class="card" id="receiver-card">
+          <div class="card-title">Receiver</div>
+          <p class="muted" id="receiver-line">No receiver found yet.</p>
+          <p class="muted small" id="receiver-extra"></p>
+        </div>
+
+        <div class="card" id="hardware-check-card">
+          <div class="card-title">7-Step Hardware Check</div>
+          <ol class="hw-step-list" id="hw-step-list"></ol>
+          <p class="hw-status-message" id="hw-status-message"></p>
+          <p class="hw-reading-rate" id="hw-reading-rate">Waiting for data…</p>
+        </div>
+
+        <div id="tx-picker-wrap" hidden>
+          <label class="field-label" for="tx-picker">Which transmitter?</label>
+          <select class="input" id="tx-picker"></select>
+          <p class="hint">More than one transmitter was heard. Pick the one you are surveying with.</p>
+        </div>
+
+        <details class="tips" id="connect-tips">
+          <summary>Receiver not found?</summary>
+          <ul>
+            <li>Use a USB <strong>data</strong> cable, not a charge-only cable.</li>
+            <li>Close the Arduino Serial Monitor — it holds the COM port open.</li>
+            <li>Install the CP210x or CH340 driver, then click Scan devices again.</li>
+          </ul>
+        </details>
+      </section>
+
+      <!-- Step 2 -->
+      <section class="step" data-step="2" hidden>
+        <div class="choice-row" id="room-choices">
+          <button class="choice is-active" data-room-mode="rectangle">Rectangle</button>
+          <button class="choice" data-room-mode="sketch">Trace a sketch</button>
+          <button class="choice" data-room-mode="more">More ways…</button>
+        </div>
+
+        <div class="room-pane" id="room-pane-rectangle">
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">Width (m)</span>
+              <input class="input" id="room-width" type="number" min="0.3" max="200" step="0.05" inputmode="decimal">
+            </label>
+            <label class="field">
+              <span class="field-label">Depth (m)</span>
+              <input class="input" id="room-depth" type="number" min="0.3" max="200" step="0.05" inputmode="decimal">
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">Quality note (optional)</span>
+            <input class="input" id="room-quality" type="text" maxlength="140" placeholder="e.g. scale from one 3.20 m reference, ±2 %">
+          </label>
+          <button class="btn btn-primary btn-block" id="create-room">Create room</button>
+          <p class="status-line" id="room-status"></p>
+        </div>
+
+        <div class="room-pane" id="room-pane-sketch" hidden>
+          <p class="instruction">Upload a photo or scan of the room plan, then click two points on it and type their real distance to set the scale.</p>
+          <input class="input" id="sketch-file" type="file" accept="image/png,image/jpeg,image/webp">
+          <div class="grid-2" id="sketch-scale-row" hidden>
+            <label class="field">
+              <span class="field-label">Real distance (m)</span>
+              <input class="input" id="sketch-distance" type="number" min="0.2" max="100" step="0.01" inputmode="decimal">
+            </label>
+            <div class="field">
+              <span class="field-label">Reference</span>
+              <button class="btn btn-ghost" id="sketch-pick-scale">Click 2 points</button>
+            </div>
+          </div>
+          <p class="status-line" id="sketch-status"></p>
+          <div class="button-row" id="sketch-tools" hidden>
+            <button class="btn btn-ghost" id="trace-undo">Undo corner</button>
+            <button class="btn btn-ghost" id="trace-obstacle">Add obstacle</button>
+            <button class="btn btn-primary" id="trace-finish">Finish outline</button>
+          </div>
+          <p class="hint" id="trace-count"></p>
+          <label class="field" id="sketch-opacity-row" hidden>
+            <span class="field-label">Sketch opacity</span>
+            <input class="range" id="sketch-opacity" type="range" min="0" max="100" value="35">
+          </label>
+        </div>
+
+        <div class="room-pane" id="room-pane-more" hidden>
+          <label class="field">
+            <span class="field-label">Shape</span>
+            <select class="input" id="preset-kind">
+              <option value="l_shape">L-shape</option>
+              <option value="u_shape">U-shape</option>
+              <option value="t_shape">T-shape</option>
+            </select>
+          </label>
+          <div class="grid-2">
+            <label class="field"><span class="field-label">Width (m)</span><input class="input" id="preset-width" type="number" min="0.5" step="0.05"></label>
+            <label class="field"><span class="field-label">Depth (m)</span><input class="input" id="preset-depth" type="number" min="0.5" step="0.05"></label>
+          </div>
+          <div class="grid-2" id="preset-cut-row">
+            <label class="field"><span class="field-label">Cut / notch width (m)</span><input class="input" id="preset-cut-width" type="number" min="0.1" step="0.05"></label>
+            <label class="field"><span class="field-label">Cut / notch depth (m)</span><input class="input" id="preset-cut-depth" type="number" min="0.1" step="0.05"></label>
+          </div>
+          <button class="btn btn-primary btn-block" id="create-preset">Create shape</button>
+          <p class="status-line" id="preset-status"></p>
+        </div>
+
+        <div class="card room-summary">
+          <div class="card-title">Current room</div>
+          <p id="room-summary-line" class="muted">—</p>
+          <p id="room-summary-quality" class="small muted"></p>
+      </div>
+      </section>
+
+      <!-- Step 3 -->
+      <section class="step" data-step="3" hidden>
+        <p class="instruction">Click the map where the transmitter sits, or type its position.</p>
+        <div class="grid-2">
+          <label class="field"><span class="field-label">x (m)</span><input class="input" id="tx-x" type="number" min="0" step="0.05" inputmode="decimal"></label>
+          <label class="field"><span class="field-label">y (m)</span><input class="input" id="tx-y" type="number" min="0" step="0.05" inputmode="decimal"></label>
+        </div>
+        <label class="field">
+          <span class="field-label">Estimated uncertainty (m, optional)</span>
+          <input class="input" id="tx-est" type="number" min="0" max="10" step="0.05" placeholder="leave empty if measured">
+        </label>
+        <button class="btn btn-primary btn-block" id="place-tx">Place transmitter</button>
+        <p class="status-line" id="tx-status"></p>
+        <p class="hint">Keep the transmitter fixed for the whole survey. Moving it changes every reading.</p>
+        <div class="placement-helper" id="placement-helper" hidden>
+          <p class="muted small">Fixed board placement</p>
+          <div class="placement-options">
+            <button class="btn btn-outline placement-btn" data-place="centre">Room centre</button>
+            <button class="btn btn-outline placement-btn" data-place="corner">Nearest corner</button>
+            <button class="btn btn-outline placement-btn" data-place="wall">Middle of a wall</button>
+            <button class="btn btn-outline placement-btn" data-place="custom">Custom drag</button>
+          </div>
+          <div class="placement-distances" id="placement-distances" hidden></div>
+          <p class="placement-sentence" id="placement-sentence"></p>
         </div>
       </section>
 
-      <aside id="panels">
-        <section class="card">
-          <h2>Link</h2>
-          <div class="row">
-            <div class="metric"><span class="metric-value" id="metric-rssi">–</span><span class="metric-unit">dBm</span></div>
-            <div class="metric small"><span class="metric-value" id="metric-pps">0</span><span class="metric-unit">pps</span></div>
-            <div class="metric small"><span class="metric-value" id="metric-loss">0</span><span class="metric-unit">% loss</span></div>
+      <!-- Step 4 -->
+      <section class="step" data-step="4" hidden>
+        <p class="instruction">Stand where you will measure, click that spot on the map, then Record.</p>
+
+        <div class="pin-row">
+          <span class="pin-label">Selected spot</span>
+          <strong id="pin-position">Click the map</strong>
+        </div>
+
+        <div class="card wifi-target-card" id="wifi-target-card">
+          <div class="card-title">
+            <span>Target Wi-Fi</span>
+            <button class="link-btn" id="target-wifi-refresh" type="button">Rescan</button>
           </div>
-          <canvas id="chart-rssi" class="chart" height="90" aria-label="RSSI over the last 60 seconds"></canvas>
-          <div class="hint" id="link-hint">channel – · age –</div>
-        </section>
+          <select class="input" id="target-wifi-select" aria-label="Select Wi-Fi network to measure">
+            <option value="">ESP-NOW Link (default)</option>
+          </select>
+          <p class="wifi-target-status" id="target-wifi-status">Using ESP32 receiver link.</p>
+        </div>
 
-        <section class="card">
-          <h2>Presence</h2>
-          <div class="row">
-            <div class="pill" id="presence-pill">waiting</div>
-            <div class="hint" id="presence-hint">calibrating the empty room…</div>
+        <label class="field">
+          <span class="field-label">RX height (m)</span>
+          <input class="input" id="rx-height" type="number" min="0" max="10" step="0.05" inputmode="decimal">
+        </label>
+
+        <button class="btn btn-record btn-block" id="record-btn">Record 30 s</button>
+        <div class="progress" id="record-progress" hidden>
+          <div class="progress-bar" id="record-bar"></div>
+        </div>
+        <div class="record-live" id="record-live" hidden>
+          <span id="record-samples">0 samples</span>
+          <span id="record-median">— dBm</span>
+          <button class="link-btn" id="record-cancel">Cancel</button>
+        </div>
+        <p class="status-line" id="record-reason"></p>
+
+        <div class="points-head">
+          <span><strong id="points-count">0</strong> points · recommended: at least 12</span>
+          <button class="link-btn" id="suggest-btn">Take me to the next spot</button>
+        </div>
+        <ul class="points-list" id="points-list"></ul>
+        <p class="muted small" id="points-empty">No points yet. Click inside the room and record the first one.</p>
+
+        <details class="tips">
+          <summary>Tips for consistent readings</summary>
+          <ul>
+            <li>Keep the receiver at the same height and antenna direction at every point.</li>
+            <li>Don't move or walk during a recording.</li>
+            <li>Stay out of the straight line between receiver and transmitter.</li>
+            <li>2.4 GHz wavelength is about 12 cm — small differences between nearby points are normal.</li>
+          </ul>
+        </details>
+      </section>
+
+      <!-- Step 5 -->
+      <section class="step" data-step="5" hidden>
+        <div id="results-empty" class="empty-state">
+          <h3>Need at least 8 points</h3>
+          <p id="results-empty-text">Record more points to see coverage, weak zones and the model comparison.</p>
+          <button class="btn btn-primary" id="results-go-survey">Go to Survey</button>
+        </div>
+
+        <div id="results-body" hidden>
+          <div class="coverage">
+            <div class="coverage-row">
+              <span class="cov-label">Strong <em>≥ <span id="thr-strong">−60</span> dBm</em></span>
+              <span class="cov-value" id="cov-strong">—</span>
+            </div>
+            <div class="bar"><span id="bar-strong" class="bar-strong"></span></div>
+            <div class="coverage-row">
+              <span class="cov-label">Fair <em><span id="thr-fair">−70…−60</span> dBm</em></span>
+              <span class="cov-value" id="cov-fair">—</span>
+            </div>
+            <div class="bar"><span id="bar-fair" class="bar-fair"></span></div>
+            <div class="coverage-row">
+              <span class="cov-label">Weak <em>&lt; <span id="thr-weak">−70</span> dBm</em></span>
+              <span class="cov-value" id="cov-weak">—</span>
+            </div>
+            <div class="bar"><span id="bar-weak" class="bar-weak"></span></div>
           </div>
-          <div class="meter" role="img" aria-label="motion score">
-            <div class="meter-fill" id="motion-fill"></div>
+          <p class="muted small" id="unknown-area"></p>
+
+          <div class="card">
+            <div class="card-title">Weak zones</div>
+            <ul class="zone-list" id="weak-zones"></ul>
+            <p class="muted small" id="weak-none">No weak zone found.</p>
           </div>
-          <div class="hint"><span id="motion-score">0</span>/100 motion</div>
-        </section>
 
-        <section class="card">
-          <h2>Activity</h2>
-          <div class="row"><span id="activity-label">unavailable</span></div>
-          <div class="hint" id="activity-reason"></div>
-        </section>
-
-        <section class="card">
-          <h2>Estimated position <span class="tag-experimental">experimental</span></h2>
-          <div class="row"><span id="position-value">unavailable</span></div>
-          <div class="hint" id="position-hint">
-            fingerprinting needs a model trained on this room; a single link is coarse
+          <div class="card">
+            <div class="card-title">Model comparison <span class="muted small">leave-one-out</span></div>
+            <table class="model-table">
+              <thead><tr><th>Model</th><th>MAE</th><th>RMSE</th></tr></thead>
+              <tbody id="model-rows"></tbody>
+            </table>
+            <p class="muted small" id="model-note"></p>
           </div>
-        </section>
 
-        <section class="card">
-          <h2>CSI waterfall</h2>
-          <canvas id="chart-waterfall" class="chart" height="130" aria-label="CSI amplitude waterfall"></canvas>
-          <div class="hint">52 used subcarriers × last 30 s</div>
-        </section>
+          <label class="check"><input type="checkbox" id="contours-toggle"> Show contour lines at the thresholds</label>
+          <label class="check"><input type="checkbox" id="export-sketch"> Include the sketch underlay in the PNG</label>
 
-        <section class="card">
-          <h2>Dead zones</h2>
-          <ul id="dead-zone-list" class="list"></ul>
-        </section>
+          <p class="status-line" id="export-status"></p>
+        </div>
+      </section>
 
-        <section class="card">
-          <h2>Access points</h2>
-          <table class="ap-table">
-            <thead>
-              <tr>
-                <th><button type="button" data-sort="ssid">SSID</button></th>
-                <th><button type="button" data-sort="bssid">BSSID</button></th>
-                <th><button type="button" data-sort="channel">Ch</button></th>
-                <th><button type="button" data-sort="security">Security</button></th>
-                <th><button type="button" data-sort="rssi">RSSI</button></th>
-              </tr>
-            </thead>
-            <tbody id="ap-rows"></tbody>
-          </table>
-          <div class="hint">flags potentially suspicious APs; not proof of attack</div>
-        </section>
+    </div>
 
-        <section class="card">
-          <h2>Alerts</h2>
-          <ul id="alert-list" class="alerts"></ul>
-        </section>
-      </aside>
-    </main>
+    <div class="panel-foot" id="panel-foot"></div>
+  </aside>
+</main>
 
-    <footer>
-      <span id="footer-disclaimer">Position estimated by fingerprinting. ESP32 cannot sense direction.</span>
-      <span class="footer-meta" id="footer-meta">schema 1</span>
-    </footer>
+<section class="wifi-view" id="view-wifi" hidden>
+  <div class="wifi-head">
+    <div>
+      <h2>Wi-Fi networks</h2>
+      <p class="muted small" id="wifi-sub">Passive scan of what this computer sees. AirTrace never connects or injects frames.</p>
+    </div>
+    <div class="button-row">
+      <button class="btn btn-primary" id="wifi-scan">Rescan now</button>
+      <button class="btn btn-ghost" id="wifi-csv">Export CSV</button>
+    </div>
+  </div>
 
-    <script type="module" src="./js/main.js"></script>
-  </body>
+  <div class="wifi-chips">
+    <span class="chip" id="wifi-count">— networks</span>
+    <span class="chip" id="wifi-esp">ESP-NOW channel —</span>
+    <span class="chip" id="wifi-overlap">Channel overlap —</span>
+    <span class="chip" id="wifi-alerts">No alerts</span>
+  </div>
+
+  <p class="status-line" id="wifi-error" hidden></p>
+
+  <div class="card channel-card">
+    <div class="card-title">2.4 GHz channel occupancy</div>
+    <div class="channel-strip" id="channel-strip"></div>
+    <p class="muted small" id="channel-note"></p>
+  </div>
+
+  <div class="wifi-columns">
+    <div class="card">
+      <div class="card-title">Networks</div>
+      <div class="table-wrap">
+        <table class="wifi-table">
+          <thead><tr><th>SSID</th><th>BSSID</th><th>Ch</th><th>Band</th><th>Signal</th><th>Security</th><th>Mine</th></tr></thead>
+          <tbody id="wifi-rows"></tbody>
+        </table>
+      </div>
+      <p class="muted small" id="wifi-empty">No scan yet.</p>
+    </div>
+    <div class="card">
+      <div class="card-title">Alerts</div>
+      <ul class="alert-list" id="wifi-alert-list"></ul>
+      <p class="muted small" id="wifi-alert-empty">Mark your own networks as “Mine” to get evil-twin and open-network alerts.</p>
+    </div>
+  </div>
+</section>
+
+<footer class="statusbar">
+  <span class="statusbar-hint" id="statusbar-hint">Step 1 · connect the receiver</span>
+  <div class="statusbar-actions">
+    <button class="link-btn" id="diag-toggle" aria-expanded="false">Diagnostics</button>
+    <button class="link-btn" id="settings-toggle" aria-expanded="false">Settings</button>
+  </div>
+</footer>
+
+<aside class="drawer" id="diag-drawer" hidden>
+  <div class="drawer-head">
+    <h3>Diagnostics</h3>
+    <button class="icon-btn" data-close="diag-drawer">Close</button>
+  </div>
+  <div class="drawer-body">
+    <div class="diag-grid">
+      <div><span>Serial</span><strong id="diag-serial">—</strong></div>
+      <div><span>Lines/s</span><strong id="diag-rate">—</strong></div>
+      <div><span>Malformed</span><strong id="diag-malformed">—</strong></div>
+      <div><span>Dropped</span><strong id="diag-dropped">—</strong></div>
+      <div><span>Foreign</span><strong id="diag-foreign">—</strong></div>
+      <div><span>Ports</span><strong id="diag-ports">—</strong></div>
+    </div>
+    <ul class="diag-lines" id="diag-lines"></ul>
+    <div class="card">
+      <div class="card-title">Transmitters heard</div>
+      <ul class="source-list" id="diag-sources"></ul>
+    </div>
+  </div>
+</aside>
+
+<aside class="drawer" id="settings-drawer" hidden>
+  <div class="drawer-head">
+    <h3>Advanced settings</h3>
+    <button class="icon-btn" data-close="settings-drawer">Close</button>
+  </div>
+  <div class="drawer-body">
+    <label class="field">
+      <span class="field-label">Record duration</span>
+      <select class="input" id="set-record">
+        <option value="15">Quick · 15 s</option>
+        <option value="30">Standard · 30 s</option>
+        <option value="60">Careful · 60 s</option>
+      </select>
+    </label>
+    <label class="field">
+      <span class="field-label">No estimate beyond (m from a point)</span>
+      <input class="input" id="set-gap" type="number" min="0.2" max="20" step="0.1">
+    </label>
+    <div class="grid-2">
+      <label class="field"><span class="field-label">Strong ≥ (dBm)</span><input class="input" id="set-strong" type="number" min="-110" max="-1" step="1"></label>
+      <label class="field"><span class="field-label">Weak &lt; (dBm)</span><input class="input" id="set-weak" type="number" min="-110" max="-1" step="1"></label>
+    </div>
+    <div class="grid-2">
+      <label class="field"><span class="field-label">Unstable above std (dB)</span><input class="input" id="set-std" type="number" min="0.5" max="30" step="0.5"></label>
+      <label class="field"><span class="field-label">Re-record warning (dB)</span><input class="input" id="set-rerecord" type="number" min="0.5" max="30" step="0.5"></label>
+    </div>
+    <label class="field">
+      <span class="field-label">Default RX height (m)</span>
+      <input class="input" id="set-rx-height" type="number" min="0" max="10" step="0.05">
+    </label>
+
+    <label class="field">
+      <span class="field-label">Which board stays fixed?</span>
+      <select class="input" id="set-role">
+        <option value="TX fixed, RX moves">TX fixed, RX moves</option>
+        <option value="RX fixed (laptop stays put), TX moves with a power bank">RX fixed (laptop stays put), TX moves with a power bank</option>
+      </select>
+      <p class="hint">The second option is easiest because the USB cable no longer limits where you can walk. The radio path is nearly the same in both directions, so the maps are comparable — do not mix both in one survey.</p>
+    </label>
+
+    <label class="field">
+      <span class="field-label">Appearance</span>
+      <select class="input" id="set-appearance">
+        <option value="dark">Dark (default)</option>
+        <option value="light">Light</option>
+        <option value="system">Match system</option>
+      </select>
+    </label>
+
+    <div class="button-row">
+      <button class="btn btn-primary" id="settings-save">Save</button>
+      <button class="btn btn-ghost" id="settings-reset">Reset thresholds</button>
+    </div>
+    <p class="status-line" id="settings-status"></p>
+    <p class="muted small">Room outline, transmitter position and recorded points are never deleted when you change a setting.</p>
+  </div>
+</aside>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
 </html>

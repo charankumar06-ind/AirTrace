@@ -1,4 +1,4 @@
-"""FastAPI application: one WebSocket at ~2 Hz, REST for everything else.
+"""FastAPI application: one WebSocket (~10 Hz) and focused REST routes.
 
 The dashboard is served from ``dashboard/`` as static files; there is no build
 step and no external request at runtime.
@@ -9,26 +9,43 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend import contracts, model_registry
+from backend import contracts, export_v6, shapes, sketch, wifi_networks
+from backend import devices as serial_devices
+from backend import plan as plan_mod
 from backend.config import PROJECT_ROOT, AppConfig, get_config
+from backend.devices import DeviceTable
+from backend.lines import LineParser
 from backend.schemas import (
-    AckRequest,
+    DeviceSelectRequest,
     ImpairmentRequest,
-    ModeRequest,
+    PointNoteRequest,
+    PointRecordRequest,
+    PresetRequest,
+    RoomRequest,
+    SerialSettingsRequest,
+    SettingsRequest,
+    SimPositionRequest,
+    TxRequest,
+    WifiAlertAckRequest,
+    WifiMineRequest,
     validate_snapshot,
 )
 from backend.serial_reader import SerialReader
 from backend.simulator import SimulatedSource
 from backend.state import RuntimeState
+from backend.store import Store
 
 LOG = logging.getLogger("airtrace.api")
 DASHBOARD_DIR = PROJECT_ROOT / "dashboard"
@@ -40,33 +57,70 @@ def _utc_iso() -> str:
 
 
 class Runtime:
-    """Owns the source, the state and the broadcast loop."""
+    """Owns the serial/simulator source, state, Wi-Fi service, and broadcast loop."""
 
     def __init__(self, config: AppConfig, *, simulate: bool) -> None:
         self.config = config
-        self.source = "simulated" if simulate else "live"
-        self.state = RuntimeState(config, self.source)
-        self.simulator: SimulatedSource | None = SimulatedSource(config) if simulate else None
-        # Live mode reads the RX board; the simulator is never opened together with it.
-        self.reader: SerialReader | None = SerialReader(config) if not simulate else None
+        self.source = contracts.SOURCE_SIMULATED if simulate else contracts.SOURCE_LIVE
+        db_override = os.environ.get("AIRTRACE_DB")
+        database = Path(db_override) if db_override else Path(config.paths.database)
+        if not database.is_absolute():
+            database = PROJECT_ROOT / database
+        self.store = Store(database)
+        self.state = RuntimeState(config, self.source, self.store)
+        self.simulator: SimulatedSource | None = (
+            SimulatedSource(self.state._config) if simulate else None
+        )
+        self._sim_parser: LineParser | None = LineParser() if simulate else None
+        self._sim_debug_window: deque[tuple[float, int]] = deque(maxlen=40)
+        self._sim_xy: tuple[float, float] | None = None
+        self.reader: SerialReader | None = (
+            None
+            if simulate
+            else SerialReader(self.state._config, last_rx_port=self.state.last_rx_port)
+        )
         self._serial_task: asyncio.Task[None] | None = None
         self.clients: set[WebSocket] = set()
         self._task: asyncio.Task[None] | None = None
+        self._wifi_task: asyncio.Task[None] | None = None
+        self._wifi_auto_scan: bool = True
+        self.wifi_networks = wifi_networks.WifiNetworkService(
+            auto_scan_s=config.wifi_panel.auto_scan_s,
+            store=self.store,
+        )
 
     async def start(self) -> None:
-        if self.simulator is not None:
-            self.state.set_authorized(self.simulator.authorized())
-            # Demo heatmap from a simulated survey; labelled simulated everywhere.
-            self.state.spatial.fit(self.simulator.survey())
-            self.state.set_prediction(self.state.spatial.predict())
         if self.reader is not None:
             self._serial_task = asyncio.create_task(
-                self.reader.run(self._ingest_serial), name="airtrace-serial"
+                self.reader.run(
+                    self._ingest_serial_lines,
+                    self._handle_serial_disconnect,
+                    self._handle_serial_scan,
+                    self._handle_rx_activity,
+                ),
+                name="airtrace-serial",
             )
         self._task = asyncio.create_task(self._loop(), name="airtrace-loop")
+        self._wifi_task = asyncio.create_task(self._wifi_loop(), name="airtrace-wifi")
 
-    async def _ingest_serial(self, frames: list) -> None:
-        self.state.ingest(frames, time.monotonic())
+    async def _handle_rx_activity(self, port: str) -> None:
+        self.state.devices.observe_rx_activity(port, time.monotonic())
+        if self.reader is not None:
+            self.state.set_debug(self.reader.debug_snapshot(time.monotonic()))
+
+    async def _ingest_serial_lines(self, items: list, port: str) -> None:
+        now = time.monotonic()
+        self.state.ingest_summaries(items, now, port=port)
+        if self.reader is not None:
+            self.state.set_debug(self.reader.debug_snapshot(now))
+
+    async def _handle_serial_disconnect(self, error: str | None) -> None:
+        self.state.mark_serial_disconnected(error)
+        if self.reader is not None:
+            self.state.set_debug(self.reader.debug_snapshot(time.monotonic()))
+
+    async def _handle_serial_scan(self, scan: dict[str, Any]) -> None:
+        self.state.devices.claim_scan(scan, time.monotonic())
 
     async def stop(self) -> None:
         if self.reader is not None:
@@ -76,11 +130,103 @@ class Runtime:
                 with suppress(asyncio.CancelledError):
                     await self._serial_task
                 self._serial_task = None
+        if self._wifi_task is not None:
+            self._wifi_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._wifi_task
+            self._wifi_task = None
         if self._task is not None:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        self.state._flush_samples(time.monotonic(), force=True)
+        self.store.close()
+
+    async def set_mode(self, simulate: bool) -> dict[str, Any]:
+        """Switch between simulated signal mode and live hardware-detect mode."""
+        target = contracts.SOURCE_SIMULATED if simulate else contracts.SOURCE_LIVE
+        if self.source == target:
+            return {"source": self.source, "devices": self.state.devices_snapshot(time.monotonic())}
+
+        if self.reader is not None:
+            self.reader.stop()
+            if self._serial_task is not None:
+                self._serial_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._serial_task
+                self._serial_task = None
+            self.reader = None
+
+        self.source = target
+        self.state.source = target
+        self.state.survey.source = target
+        self.state.devices = DeviceTable(simulated=simulate)
+
+        if simulate:
+            self.simulator = SimulatedSource(self.state._config)
+            self._sim_parser = LineParser()
+        else:
+            self.simulator = None
+            self._sim_parser = None
+            self.reader = SerialReader(self.state._config, last_rx_port=self.state.last_rx_port)
+            self._serial_task = asyncio.create_task(
+                self.reader.run(
+                    self._ingest_serial_lines,
+                    self._handle_serial_disconnect,
+                    self._handle_serial_scan,
+                    self._handle_rx_activity,
+                ),
+                name="airtrace-serial",
+            )
+            self.scan_devices()
+
+        await self.broadcast()
+        return {"source": self.source, "devices": self.state.devices_snapshot(time.monotonic())}
+
+    async def _wifi_loop(self) -> None:
+        await asyncio.sleep(0.5)
+        interval = max(2.0, float(self.config.wifi_panel.auto_scan_s))
+        while True:
+            if self._wifi_auto_scan:
+                with suppress(Exception):
+                    await asyncio.to_thread(self.wifi_networks.scan, self.state.esp_channel())
+            await asyncio.sleep(interval)
+
+    def _sim_debug_snapshot(self, now: float) -> dict[str, object]:
+        assert self._sim_parser is not None
+        stats = self._sim_parser.stats
+        parsed = int(stats.parsed)
+        self._sim_debug_window.append((now, parsed))
+        while len(self._sim_debug_window) > 1 and now - self._sim_debug_window[0][0] > 5.0:
+            self._sim_debug_window.popleft()
+        first_t, first_count = self._sim_debug_window[0]
+        span = now - first_t
+        rate = (parsed - first_count) / span if span > 0.25 else 0.0
+        return {
+            "available": True,
+            "lines": [
+                {"kind": kind, "text": text} for kind, text in list(self._sim_parser.recent)[-20:]
+            ],
+            "line_count": int(stats.lines),
+            "parsed": parsed,
+            "malformed": int(stats.malformed),
+            "ignored": int(stats.ignored),
+            "rate_hz": round(rate, 1),
+            "last_error": stats.last_error,
+        }
+
+    def set_sim_position(self, x: float, y: float) -> None:
+        self._sim_xy = (float(x), float(y))
+
+    def _shadow_db(self, x: float, y: float) -> float:
+        """Simulated wall shadow: the TX-RX segment crossing an obstacle costs 8 dB."""
+        survey = self.state.survey
+        tx = (survey.tx_x, survey.tx_y)
+        for obstacle in survey.room.obstacles:
+            if _segment_crosses_polygon(tx, (x, y), obstacle):
+                return 8.0
+        return 0.0
 
     async def _loop(self) -> None:
         last = time.monotonic()
@@ -91,38 +237,105 @@ class Runtime:
             dt = min(max(now - last, 0.0), 0.25)
             last = now
 
-            frames = self.simulator.advance(dt) if self.simulator else []
-            self.state.ingest(frames, now)
+            # One bad packet, export or Wi-Fi summary must never kill the loop:
+            # without this the dashboard silently freezes on its last snapshot.
+            try:
+                if self.simulator is not None and self._sim_parser is not None:
+                    recorder = self.state.survey.recorder
+                    if recorder is not None:
+                        rx_xy = (recorder.x, recorder.y)
+                    elif self._sim_xy is not None:
+                        rx_xy = self._sim_xy
+                    else:
+                        room = self.state.survey.room
+                        rx_xy = (room.width_m * 0.5, room.depth_m * 0.5)
+                    self.simulator.shadow_db = self._shadow_db(*rx_xy)
+                    raw = self.simulator.advance_bytes(dt, rx_xy=rx_xy)
+                    if raw:
+                        items = self._sim_parser.feed(raw)
+                        self.state.ingest_summaries(items, now, port="SIMULATED")
+                    self.state.set_debug(self._sim_debug_snapshot(now))
 
-            if self.simulator is not None:
-                self.state.scenario = self.simulator.scenario_label
-                self.state.impairment = self.simulator.impairment_label
+                if now >= next_send:
+                    next_send = now + 1.0 / self.config.api.ws_hz
+                    if self.reader is not None:
+                        self.state.set_debug(self.reader.debug_snapshot(now))
+                    wifi_summary = self.wifi_networks.summary(self.state.esp_channel())
+                    self.state.tick(now, wifi_summary)
+                    await self.broadcast()
+            except Exception:  # noqa: BLE001
+                LOG.exception("background loop iteration failed; continuing")
 
-            if now >= next_send:
-                next_send = now + 1.0 / self.config.api.ws_hz
-                self.state.tick(now, self.simulator.aps() if self.simulator else None)
-                await self.broadcast()
+    def scan_devices(self) -> dict[str, Any]:
+        """Probe serial ports for HELLO,RX; auto-select RX port when found."""
+        baud = self.reader.baud if self.reader is not None else self.state._config.serial.baud
+        if self.simulator is not None:
+            result: dict[str, Any] = {
+                "at": _utc_iso(),
+                "baud": baud,
+                "ports": [],
+                "rx_ports": [],
+                "selected_port": None,
+                "tx_ports": [],
+                "unknown_ports": [],
+                "message": "Simulated source: no serial ports are opened.",
+            }
+            self.state.devices.claim_scan(result, time.monotonic())
+            return result
+
+        active_port = self.reader.active_port if self.reader else None
+        active_hello = self.state.devices.rx if active_port else None
+        result = serial_devices.scan_devices(
+            baud=baud,
+            active_rx_port=active_port,
+            active_rx_hello=active_hello,
+            last_rx_port=self.state.last_rx_port,
+        )
+        self.state.devices.claim_scan(result, time.monotonic())
+        selected_port = result.get("selected_port")
+        if selected_port and self.reader is not None:
+            self.reader.set_port(str(selected_port))
+        LOG.info("device scan: %s", result.get("message"))
+        return result
 
     def payload(self) -> dict[str, Any]:
         now = time.monotonic()
+        self.state.set_wifi_summary(self.wifi_networks.summary(self.state.esp_channel()))
         snapshot = self.state.snapshot(now, _utc_iso())
-        # Validate what we send: a renamed key must fail here, not in the browser.
         validate_snapshot(snapshot)
         return snapshot
 
     async def broadcast(self) -> None:
+        if not self.clients:
+            return
         payload = json.dumps(self.payload())
         dead: list[WebSocket] = []
         for client in self.clients:
             try:
                 await client.send_text(payload)
-            except Exception:  # noqa: BLE001 - a closed socket is not an error
+            except Exception:  # noqa: BLE001
                 dead.append(client)
         for client in dead:
             self.clients.discard(client)
 
 
-def create_app(config: AppConfig | None = None, *, simulate: bool = False) -> FastAPI:
+def _segment_crosses_polygon(
+    a: tuple[float, float], b: tuple[float, float], polygon: list[list[float]]
+) -> bool:
+    n = len(polygon)
+    for index in range(n):
+        c = (float(polygon[index][0]), float(polygon[index][1]))
+        d = (float(polygon[(index + 1) % n][0]), float(polygon[(index + 1) % n][1]))
+        if shapes.segments_intersect(a, b, c, d):
+            return True
+    return False
+
+
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    simulate: bool = False,
+) -> FastAPI:
     settings = config or get_config()
 
     @asynccontextmanager
@@ -137,12 +350,17 @@ def create_app(config: AppConfig | None = None, *, simulate: bool = False) -> Fa
 
     app = FastAPI(
         title="AirTrace",
-        version="0.2.0",
-        description=(
-            f"Wireless environment mapping and security analysis. {contracts.POSITION_DISCLAIMER}"
-        ),
+        version="1.0.0",
+        description="Room signal heatmap for ESP32 ESP-NOW RSSI",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def no_stale_dashboard(request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith("/api"):
+            response.headers["Cache-Control"] = "no-store, must-revalidate"
+        return response
 
     def runtime_of(app: FastAPI) -> Runtime:
         runtime: Runtime | None = getattr(app.state, "runtime", None)
@@ -150,106 +368,383 @@ def create_app(config: AppConfig | None = None, *, simulate: bool = False) -> Fa
             raise HTTPException(status_code=503, detail="runtime not started")
         return runtime
 
+    def survey_of(app: FastAPI):
+        return runtime_of(app).state.survey
+
+    # -- config, health ---------------------------------------------------- #
+
     @app.get("/api/config")
     def get_config_endpoint() -> dict[str, Any]:
-        columns, rows = contracts.grid_dimensions(settings.room)
-        zone_columns, zone_rows = contracts.zone_dimensions(settings.room)
+        runtime = runtime_of(app)
+        live = runtime.config
         return {
-            "room": settings.room.model_dump(),
-            "tx": settings.tx.model_dump(),
-            "rx": settings.rx.model_dump(),
-            "grid": {
-                "columns": columns,
-                "rows": rows,
-                "cells": contracts.cell_count(settings.room),
+            "room_default": live.room.model_dump(),
+            "tx_default": live.tx.model_dump(),
+            "survey": live.survey.model_dump(),
+            "spatial": live.spatial.model_dump(),
+            "tx_rate_hz": live.wifi.tx_rate_hz,
+            "ws_hz": live.api.ws_hz,
+            "serial": {"baud": live.serial.baud, "port": live.serial.port},
+            "wifi_panel": live.wifi_panel.model_dump(),
+            "heatmap_scale": {
+                "min_dbm": contracts.HEATMAP_MIN_DBM,
+                "max_dbm": contracts.HEATMAP_MAX_DBM,
             },
-            "zones": {
-                "columns": zone_columns,
-                "rows": zone_rows,
-                "centres": contracts.zone_centres(settings.room),
+            "thresholds": {
+                "strong_dbm": live.survey.strong_dbm,
+                "weak_below_dbm": live.survey.weak_below_dbm,
             },
-            "channel": settings.wifi.channel,
-            "tx_rate_hz": settings.wifi.tx_rate_hz,
-            "ws_hz": settings.api.ws_hz,
-            "mode": runtime_of(app).state.mode,
-            "source": runtime_of(app).source,
-            "feature_version": contracts.FEATURE_VERSION,
+            "record_choices": {"quick": 15, "standard": 30, "careful": 60},
+            "source": runtime.source,
             "schema_version": contracts.WS_SCHEMA_VERSION,
-            "disclaimers": {
-                "position": contracts.POSITION_DISCLAIMER,
-                "security": contracts.SECURITY_DISCLAIMER,
-            },
         }
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         runtime = runtime_of(app)
-        now = time.monotonic()
-        return runtime.state.snapshot(now, _utc_iso())["health"]
+        return runtime.state.snapshot(time.monotonic(), _utc_iso())["health"]
 
-    @app.get("/api/aps")
-    def aps() -> dict[str, Any]:
-        runtime = runtime_of(app)
-        return {"aps": runtime.state.aps, "count": len(runtime.state.aps)}
+    # -- devices ----------------------------------------------------------- #
 
-    @app.get("/api/alerts")
-    def alerts() -> dict[str, Any]:
-        runtime = runtime_of(app)
-        return {
-            "alerts": [alert.to_dict() for alert in runtime.state.alerts],
-            "disclaimer": contracts.SECURITY_DISCLAIMER,
-        }
+    @app.get("/api/devices")
+    def devices_view() -> dict[str, Any]:
+        return runtime_of(app).state.devices_snapshot(time.monotonic())
 
-    @app.post("/api/alerts/ack")
-    def acknowledge(payload: AckRequest) -> dict[str, Any]:
-        if not runtime_of(app).state.acknowledge(payload.id):
-            raise HTTPException(status_code=404, detail="unknown alert id")
-        return {"acknowledged": payload.id}
-
-    @app.get("/api/history")
-    def history() -> dict[str, Any]:
-        runtime = runtime_of(app)
-        return {"samples": runtime.state.history()}
-
-    @app.get("/api/models")
-    def models() -> dict[str, Any]:
-        return model_registry.registry(settings)
+    @app.post("/api/devices/scan")
+    def devices_scan() -> dict[str, Any]:
+        return runtime_of(app).scan_devices()
 
     @app.post("/api/mode")
-    def set_mode(payload: ModeRequest) -> dict[str, Any]:
-        return {"mode": runtime_of(app).state.set_mode(payload.mode)}
+    async def switch_mode(payload: dict[str, Any]) -> dict[str, Any]:
+        mode = str(payload.get("mode", "")).strip().lower()
+        if mode not in ("simulated", "hardware", "live"):
+            raise HTTPException(status_code=400, detail="mode must be 'simulated' or 'hardware'")
+        return await runtime_of(app).set_mode(simulate=(mode == "simulated"))
 
-    @app.post("/api/calibrate/empty")
-    def calibrate() -> dict[str, Any]:
+    @app.post("/api/devices/select")
+    def devices_select(payload: DeviceSelectRequest) -> dict[str, Any]:
         runtime = runtime_of(app)
-        runtime.state.presence.start_calibration(time.monotonic())
+        try:
+            return runtime.state.select_tx_source(payload.mac)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.post("/api/devices/serial")
+    def devices_serial_settings(payload: SerialSettingsRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        saved = runtime.state.set_serial_settings(payload.port, payload.baud)
+        if runtime.reader is not None:
+            runtime.reader.set_serial_settings(payload.port, payload.baud)
+        return {"serial": saved, "devices": runtime.state.devices_snapshot(time.monotonic())}
+
+    # -- Wi-Fi networks tab ----------------------------------------------- #
+
+    @app.get("/api/wifi/networks")
+    def wifi_networks_latest() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return runtime.wifi_networks.snapshot(runtime.state.esp_channel())
+
+    @app.get("/api/wifi/scan")
+    async def wifi_networks_scan() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return await asyncio.to_thread(runtime.wifi_networks.scan, runtime.state.esp_channel())
+
+    @app.post("/api/wifi/mine")
+    def wifi_networks_mine(payload: WifiMineRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        esp_ch = runtime.state.esp_channel()
+        if payload.entries is not None:
+            return runtime.wifi_networks.merge_mine(
+                [(entry.ssid, entry.bssid) for entry in payload.entries],
+                esp_channel=esp_ch,
+            )
+        if not payload.bssid:
+            raise HTTPException(status_code=422, detail="bssid is required")
+        return runtime.wifi_networks.set_mine(
+            payload.ssid, payload.bssid, bool(payload.mine), esp_channel=esp_ch
+        )
+
+    @app.post("/api/wifi/alerts/ack")
+    def wifi_alert_ack(payload: WifiAlertAckRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return runtime.wifi_networks.acknowledge_alert(
+            payload.id, esp_channel=runtime.state.esp_channel()
+        )
+
+    @app.post("/api/wifi/autoscan")
+    def wifi_autoscan_toggle(payload: dict[str, Any]) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        runtime._wifi_auto_scan = bool(payload.get("enabled", True))
+        return {"enabled": runtime._wifi_auto_scan}
+
+    # -- room -------------------------------------------------------------- #
+
+    @app.get("/api/room")
+    def get_room() -> dict[str, Any]:
+        survey = survey_of(app)
         return {
-            "status": "calibrating",
-            "seconds": settings.presence.baseline_seconds,
-            "note": "keep the room empty until the dashboard reports calibrated",
+            "room": survey.room.to_dict(),
+            "tx": survey.tx_payload(),
+            "points": len(survey.points),
+            "thresholds": survey.thresholds(),
         }
 
-    @app.post("/api/survey/start")
-    def survey_start() -> dict[str, Any]:
-        runtime = runtime_of(app)
-        cell = runtime.state.start_survey()
-        return {"status": "recording", "cell_index": cell}
+    @app.put("/api/room")
+    def put_room(payload: RoomRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        raw = payload.model_dump(exclude_none=True)
+        try:
+            plan = survey.set_room(raw)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {"room": plan.to_dict(), "tx": survey.tx_payload()}
 
-    @app.post("/api/survey/stop")
-    def survey_stop() -> dict[str, Any]:
+    @app.post("/api/room/preset")
+    def post_room_preset(payload: PresetRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        try:
+            plan = plan_mod.from_preset(payload.kind, payload.params, quality=payload.quality)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        survey.set_room({"outline": plan.outline, "source": plan.source, "quality": plan.quality})
+        return {"room": survey.room.to_dict(), "tx": survey.tx_payload()}
+
+    @app.post("/api/room/sketch")
+    async def upload_sketch(request: Request) -> dict[str, Any]:
         runtime = runtime_of(app)
-        result = runtime.state.stop_survey()
-        if not result["cells"]:
-            raise HTTPException(status_code=409, detail="no survey samples were recorded")
-        return {"status": "fitted", **result}
+        content_type = request.headers.get("content-type", "")
+        raw_body = await request.body()
+        if len(raw_body) > sketch.MAX_SKETCH_BYTES + 65536:
+            raise HTTPException(status_code=413, detail="Sketch image exceeds the 10 MB limit.")
+        if "multipart/form-data" in content_type.lower():
+            from email.parser import BytesParser
+            from email.policy import default as email_default
+
+            msg = BytesParser(policy=email_default).parsebytes(
+                f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode() + raw_body
+            )
+            file_bytes: bytes | None = None
+            for part in msg.iter_parts():
+                if part.get_content_disposition() == "form-data":
+                    payload = part.get_payload(decode=True)
+                    if isinstance(payload, bytes) and payload:
+                        file_bytes = payload
+                        break
+            if file_bytes is None:
+                raise HTTPException(status_code=422, detail="No file part found in the upload.")
+            raw = file_bytes
+        else:
+            raw = raw_body
+        if len(raw) > sketch.MAX_SKETCH_BYTES:
+            raise HTTPException(status_code=413, detail="Sketch image exceeds the 10 MB limit.")
+        try:
+            info = sketch.process_sketch_upload(raw, runtime.store.sketches_dir())
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        runtime.store.record_sketch(
+            info["id"], info["width"], info["height"], info["source_format"]
+        )
+        return {
+            **info,
+            "url": f"/api/room/sketch/{info['id']}",
+            "opencv_available": sketch.opencv_available(),
+        }
+
+    @app.get("/api/room/sketch/{sketch_id}")
+    def get_sketch_image(sketch_id: str) -> Response:
+        runtime = runtime_of(app)
+        try:
+            path = sketch.sketch_file_path(runtime.store.sketches_dir(), sketch_id)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Sketch image not found.")
+        return FileResponse(path, media_type="image/png")
+
+    # -- transmitter ------------------------------------------------------- #
+
+    @app.put("/api/tx")
+    def set_tx(payload: TxRequest) -> dict[str, Any]:
+        try:
+            return survey_of(app).set_tx(payload.x, payload.y, payload.estimated_m)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    # -- points ------------------------------------------------------------ #
+
+    @app.get("/api/points")
+    def get_points() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        survey = runtime.state.survey
+        now = time.monotonic()
+        return {
+            "points": survey.points,
+            "recording": survey.recording_progress(now),
+            "last_result": survey.last_result,
+            "suggest": survey.suggest(),
+            "thresholds": survey.thresholds(),
+            "can_record": runtime.state.can_record(now),
+        }
+
+    @app.post("/api/points/record")
+    def record_point(payload: PointRecordRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        try:
+            progress = runtime.state.start_recording(
+                time.monotonic(),
+                payload.x,
+                payload.y,
+                seconds=payload.seconds,
+                rx_height_m=payload.rx_height_m,
+                point_id=payload.point_id,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        runtime.set_sim_position(payload.x, payload.y)
+        return progress
+
+    @app.post("/api/points/cancel")
+    def cancel_point() -> dict[str, Any]:
+        return survey_of(app).cancel(time.monotonic())
+
+    @app.patch("/api/points/{point_id}")
+    def patch_point(point_id: int, payload: PointNoteRequest) -> dict[str, Any]:
+        try:
+            return survey_of(app).update_point(point_id, payload.note)
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @app.delete("/api/points/{point_id}")
+    def delete_point(point_id: int) -> dict[str, Any]:
+        try:
+            survey_of(app).delete_point(point_id)
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        return {"deleted": point_id}
+
+    @app.post("/api/points/clear")
+    def clear_points() -> dict[str, Any]:
+        survey_of(app).clear_points()
+        return {"status": "cleared"}
+
+    @app.get("/api/points/suggest")
+    def suggest_next() -> dict[str, Any]:
+        suggestion = survey_of(app).suggest()
+        if suggestion is None:
+            return {"available": False, "reason": "Draw the room first."}
+        return {"available": True, **suggestion}
+
+    # -- heatmap, analysis, export ---------------------------------------- #
+
+    @app.get("/api/heatmap")
+    def get_heatmap(res: float | None = None) -> dict[str, Any]:
+        survey = survey_of(app)
+        heat = survey.heatmap()
+        payload = heat.to_dict()
+        if res is not None:
+            payload["requested_res_m"] = max(0.05, min(1.0, float(res)))
+        payload["point_list"] = survey.points
+        payload["tx"] = survey.tx_payload()
+        payload["room"] = survey.room.to_dict()
+        return payload
+
+    @app.get("/api/analysis")
+    def get_analysis() -> dict[str, Any]:
+        return {"analysis": survey_of(app).analysis()}
+
+    @app.get("/api/export/csv")
+    def export_csv() -> Response:
+        runtime = runtime_of(app)
+        survey = runtime.state.survey
+        is_demo = runtime.source == contracts.SOURCE_SIMULATED
+        text = export_v6.points_csv(
+            plan=survey.room, points=survey.points, tx=survey.tx_payload(), simulated=is_demo,
+            role=survey.store.get_setting("survey_role_v6") or "TX fixed, RX moves"
+        )
+        filename = "airtrace_points_SIMULATED.csv" if is_demo else "airtrace_points.csv"
+        return Response(
+            content=text,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/export/png")
+    def export_png(sketch_underlay: bool = False) -> Response:
+        runtime = runtime_of(app)
+        survey = runtime.state.survey
+        if len(survey.points) < 3:
+            raise HTTPException(
+                status_code=409, detail="Record at least 3 points before exporting a heatmap."
+            )
+        try:
+            content = export_v6.render_png(
+                plan=survey.room,
+                points=survey.points,
+                heat=survey.heatmap(),
+                tx=survey.tx_payload(),
+                rx_height_m=survey.config.survey.rx_height_m,
+                thresholds=survey.thresholds(),
+                include_sketch=bool(sketch_underlay),
+                sketches_dir=runtime.store.sketches_dir(),
+                simulated=runtime.source == contracts.SOURCE_SIMULATED,
+            )
+        except Exception as error:  # noqa: BLE001
+            LOG.exception("PNG export failed")
+            raise HTTPException(status_code=500, detail=f"PNG export failed: {error}") from error
+        filename = (
+            "airtrace_heatmap_SIMULATED.png"
+            if runtime.source == "simulated"
+            else "airtrace_heatmap.png"
+        )
+        return Response(
+            content=content,
+            media_type="image/png",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # -- settings ---------------------------------------------------------- #
+
+    @app.post("/api/settings")
+    def post_settings(payload: SettingsRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        patch = payload.model_dump(exclude_none=True)
+        if not patch:
+            return survey.settings_payload()
+        if (
+            patch.get("weak_below_dbm") is not None
+            and patch.get("strong_dbm") is not None
+            and patch["weak_below_dbm"] >= patch["strong_dbm"]
+        ):
+            raise HTTPException(
+                status_code=422, detail="The weak threshold must be below the strong threshold."
+            )
+        return survey.update_settings(patch)
+
+    @app.post("/api/settings/thresholds/reset")
+    def reset_thresholds() -> dict[str, Any]:
+        survey = survey_of(app)
+        survey.set_thresholds(contracts.DEFAULT_STRONG_DBM, contracts.DEFAULT_WEAK_BELOW_DBM)
+        return survey.settings_payload()
+
+    # -- simulator --------------------------------------------------------- #
 
     @app.post("/api/simulate/impairment")
     def force_impairment(payload: ImpairmentRequest) -> dict[str, Any]:
         runtime = runtime_of(app)
         if runtime.simulator is None:
-            raise HTTPException(status_code=409, detail="impairment control needs --simulate")
+            raise HTTPException(status_code=409, detail="Impairment control needs --simulate")
         applied = runtime.simulator.force_impairment(payload.kind, payload.seconds)
         return {"impairment": applied, "seconds": payload.seconds}
+
+    @app.post("/api/simulate/position")
+    def simulate_position(payload: SimPositionRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.simulator is None:
+            return {"applied": False, "reason": "live hardware mode"}
+        runtime.set_sim_position(payload.x, payload.y)
+        return {"applied": True, "x": payload.x, "y": payload.y}
+
+    # -- websocket & version ---------------------------------------------- #
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -269,9 +764,13 @@ def create_app(config: AppConfig | None = None, *, simulate: bool = False) -> Fa
     def version() -> JSONResponse:
         return JSONResponse({"name": "AirTrace", "schema_version": contracts.WS_SCHEMA_VERSION})
 
+    @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    def unknown_api_route(path: str) -> JSONResponse:
+        raise HTTPException(status_code=404, detail=f"unknown api route: /api/{path}")
+
     if DASHBOARD_DIR.is_dir():
         app.mount("/", StaticFiles(directory=DASHBOARD_DIR, html=True), name="dashboard")
-    else:  # pragma: no cover - the repository always ships a dashboard
+    else:  # pragma: no cover
         LOG.warning("dashboard directory missing: %s", DASHBOARD_DIR)
 
     return app

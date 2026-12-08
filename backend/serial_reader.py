@@ -1,13 +1,13 @@
 """Serial reader for the RX board.
 
 Three hardware facts drive this module:
-
-1. Opening the port can reset a DevKit V1 (DTR/RTS toggling). The port is opened
-   with ``dtr = False`` and ``rts = False`` and the stream is not trusted until a
-   HELLO record arrives, so a reset is tolerated instead of producing garbage.
-2. UART0 is the console, so the bootloader banner arrives as bytes that are not
-   frames. The parser resynchronises, and the discarded bytes are counted.
-3. The cable can be unplugged. Reconnection is automatic with backoff.
+1. Opening the port can reset a DevKit V1 (DTR/RTS toggling). ``dtr=False`` and
+   ``rts=False`` are set before ``open()`` where the driver allows, and ``?\\n``
+   is sent so the board responds with ``HELLO,RX,...``.
+2. UART0 is the console, so bootloader text arrives before lines. The line
+   parser discards boot-ROM banners and counts malformed lines without crashing.
+3. The cable can be pulled. On ``SerialException``, RX is marked disconnected
+   and the reader retries every 1 s, resuming without a page reload.
 """
 
 from __future__ import annotations
@@ -16,45 +16,38 @@ import asyncio
 import logging
 import threading
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import serial
 
-from backend import contracts
 from backend.config import AppConfig
-from backend.contracts import HelloFrame
-from backend.protocol import FrameParser, TextParser
+from backend.devices import (
+    PORT_BUSY_MSG,
+    is_port_busy_error,
+    scan_devices,
+)
+from backend.lines import LineParser
 
 LOG = logging.getLogger("airtrace.serial")
-
-#: Byte counts used to identify a CP210x/CH340 bridge when auto-detecting.
-KNOWN_USB_IDS = ("cp210", "ch340", "ch910", "silicon_labs")
+RETRY_INTERVAL_S = 1.0
+RESCAN_INTERVAL_S = 2.5
 
 
 @dataclass
 class ReaderStats:
     bytes_read: int = 0
-    frames: int = 0
-    csi_frames: int = 0
-    hellos: int = 0
+    lines: int = 0
     connects: int = 0
     reconnects: int = 0
     queue_overflows: int = 0
     parser_errors: int = 0
-    boot_bytes_discarded: int = 0
-    last_hello: HelloFrame | None = None
     errors: list[str] = field(default_factory=list)
 
 
-def serial_kwargs(port: str, baud: int) -> dict:
-    """Parameters that must be used when opening the RX board.
-
-    ``dtr`` and ``rts`` are set false *before* ``open()`` because the default
-    toggling resets most DevKit V1 boards, which would restart the firmware on
-    every connect attempt.
-    """
+def serial_kwargs(port: str, baud: int) -> dict[str, object]:
+    """Parameters used when opening the RX board (DTR/RTS false before open)."""
     return {
         "port": port,
         "baudrate": baud,
@@ -68,157 +61,232 @@ def serial_kwargs(port: str, baud: int) -> dict:
 
 
 def open_serial(port: str, baud: int) -> serial.Serial:
-    """Open the port without asserting DTR/RTS."""
+    """Open the port without asserting DTR/RTS where the driver allows."""
     handle = serial.Serial()
-    for key, value in serial_kwargs(port, baud).items():
-        setattr(handle, key, value)
+    kwargs = serial_kwargs(port, baud)
+    for key, value in kwargs.items():
+        if key in ("dtr", "rts"):
+            with suppress(Exception):
+                setattr(handle, key, value)
+        else:
+            setattr(handle, key, value)
     handle.open()
     return handle
 
 
-def discover_ports() -> list[str]:
-    """Stable device paths first, then plain ports as a fallback."""
-    by_id = Path("/dev/serial/by-id")
-    found: list[str] = []
-    if by_id.is_dir():
-        for entry in sorted(by_id.iterdir()):
-            if any(token in entry.name.lower() for token in KNOWN_USB_IDS):
-                found.append(str(entry))
-    if found:
-        return found
-
-    try:
-        from serial.tools import list_ports
-
-        for info in list_ports.comports():
-            haystack = f"{info.device} {info.description} {info.hwid}".lower()
-            if any(token in haystack for token in KNOWN_USB_IDS):
-                found.append(info.device)
-    except Exception as error:  # noqa: BLE001 - enumeration must not crash startup
-        LOG.warning("serial enumeration failed: %s", error)
-    return found
-
-
-class HelloGate:
-    """Trust the stream only after a HELLO record has been parsed."""
-
-    def __init__(self, timeout_s: float = 15.0) -> None:
-        self.timeout_s = timeout_s
-        self.ready = False
-        self.hello: HelloFrame | None = None
-        self.opened_at: float | None = None
-
-    def opened(self, now: float) -> None:
-        self.ready = False
-        self.hello = None
-        self.opened_at = now
-
-    def observe(self, frames: list, now: float | None = None) -> bool:
-        for frame in frames:
-            if isinstance(frame, HelloFrame):
-                self.ready = True
-                self.hello = frame
-        return self.ready
-
-    def timed_out(self, now: float) -> bool:
-        if self.ready or self.opened_at is None:
-            return False
-        return now - self.opened_at > self.timeout_s
-
-
 class SerialReader:
-    """Threaded reader that hands parsed frames back on the asyncio loop."""
+    """Threaded reader that hands parsed line batches back on the asyncio loop."""
 
-    def __init__(self, config: AppConfig, port: str | None = None) -> None:
+    def __init__(
+        self, config: AppConfig, port: str | None = None, *, last_rx_port: str | None = None
+    ) -> None:
         self._config = config
-        self._port = port or config.serial.port
+        self._configured_port: str | None = port or config.serial.port
+        self._selected_port: str | None = self._configured_port
+        self._last_rx_port: str | None = last_rx_port or self._configured_port
         self._baud = config.serial.baud
-        self._binary = config.serial.frame_mode == "binary"
         self.stats = ReaderStats()
         self._stop = threading.Event()
-        self._queue: asyncio.Queue[bytes] | None = None
+        self._queue: asyncio.Queue[tuple[str, str, object]] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        self._handle: serial.Serial | None = None
+        self._active_port: str | None = None
+        self._lock = threading.Lock()
+        self._parser: LineParser = LineParser()
+        self._debug_window: deque[tuple[float, int]] = deque(maxlen=40)
 
-    def _make_parser(self):
-        return FrameParser() if self._binary else TextParser()
+    @property
+    def active_port(self) -> str | None:
+        return self._active_port
+
+    @property
+    def configured_port(self) -> str | None:
+        with self._lock:
+            return self._configured_port
+
+    @property
+    def baud(self) -> int:
+        with self._lock:
+            return self._baud
+
+    def set_port(self, port: str | None) -> None:
+        """Select a port discovered by scan_devices() without blocking."""
+        with self._lock:
+            if self._configured_port is None:
+                self._selected_port = port
+
+    def set_serial_settings(self, port: str | None, baud: int) -> None:
+        """Update port/baud settings at runtime and trigger a clean reconnect."""
+        clean_port = port.strip() if isinstance(port, str) and port.strip() else None
+        with self._lock:
+            changed = (clean_port != self._configured_port) or (int(baud) != self._baud)
+            self._configured_port = clean_port
+            self._selected_port = clean_port
+            self._baud = int(baud)
+            handle = self._handle
+        if changed and handle is not None:
+            with suppress(Exception):
+                handle.close()
+
+    def _find_rx_port(self) -> tuple[str | None, str | None]:
+        """Return manual port directly, or probe all ports in parallel."""
+        with self._lock:
+            explicit = self._selected_port or self._configured_port
+            baud = self._baud
+            last_port = self._last_rx_port
+        if explicit is not None:
+            return explicit, None
+
+        scan = scan_devices(baud=baud, last_rx_port=last_port, stop_event=self._stop)
+        self._emit_event("scan", scan)
+        selected = scan.get("selected_port")
+        if selected:
+            with self._lock:
+                self._selected_port = str(selected)
+                self._last_rx_port = str(selected)
+            return str(selected), None
+        rows = scan.get("ports") or []
+        if any(row.get("error") == PORT_BUSY_MSG for row in rows):
+            return None, PORT_BUSY_MSG
+        return None, None
+
+    def _emit_event(self, kind: str, detail: object = None) -> None:
+        if self._loop is not None and self._queue is not None:
+            with suppress(Exception):
+                self._loop.call_soon_threadsafe(self._push_item, "event", kind, detail)
 
     def _reader_thread(self) -> None:
         assert self._loop is not None and self._queue is not None
-        backoff = 1.0
         while not self._stop.is_set():
-            port = self._port
+            port, probe_error = self._find_rx_port()
             if port is None:
-                candidates = discover_ports()
-                if not candidates:
-                    LOG.warning("no CP210x/CH340 serial port found; retrying in %.0fs", backoff)
-                    self._stop.wait(backoff)
-                    backoff = min(backoff * 2, 15.0)
-                    continue
-                port = candidates[0]
+                if probe_error:
+                    self._emit_event("port_error", probe_error)
+                self._stop.wait(RESCAN_INTERVAL_S if probe_error else RETRY_INTERVAL_S)
+                continue
+
             handle = None
+            with self._lock:
+                baud = self._baud
             try:
-                handle = open_serial(port, self._baud)
+                handle = open_serial(port, baud)
+                self._handle = handle
+                self._active_port = port
+                with self._lock:
+                    self._last_rx_port = port
                 self.stats.connects += 1
                 if self.stats.connects > 1:
                     self.stats.reconnects += 1
-                LOG.info("opened %s at %d baud", port, self._baud)
-                backoff = 1.0
+                LOG.info("opened %s at %d baud", port, baud)
+                self._emit_event("connected", port)
+                with self._lock:
+                    is_manual = self._configured_port is not None
+                if not is_manual:
+                    with suppress(Exception):
+                        handle.write(b"?\n")
+                        handle.flush()
+
                 while not self._stop.is_set():
+                    with self._lock:
+                        wanted = self._selected_port or self._configured_port
+                        wanted_baud = self._baud
+                    if (wanted and wanted != port) or wanted_baud != baud:
+                        break
                     data = handle.read(4096)
                     if not data:
                         continue
                     self.stats.bytes_read += len(data)
-                    self._loop.call_soon_threadsafe(self._push, data)
+                    self._loop.call_soon_threadsafe(self._push, port, data)
             except (serial.SerialException, OSError) as error:
-                self.stats.errors.append(str(error))
-                LOG.warning("serial error on %s: %s", port, error)
+                message = PORT_BUSY_MSG if is_port_busy_error(error) else str(error)
+                self.stats.errors.append(message)
+                LOG.warning("serial error on %s: %s", port, message)
+                if self._configured_port is None:
+                    # Allow re-probing in case COM port number changed on replug.
+                    with self._lock:
+                        if self._selected_port == port:
+                            self._selected_port = None
+                self._emit_event("disconnected", message)
             finally:
+                self._handle = None
+                self._active_port = None
                 if handle is not None:
                     with suppress(Exception):
                         handle.close()
-            self._stop.wait(backoff)
-            backoff = min(backoff * 2, 15.0)
+            self._stop.wait(RETRY_INTERVAL_S)
 
-    def _push(self, data: bytes) -> None:
+    def debug_snapshot(self, now: float | None = None) -> dict[str, object]:
+        """Last raw lines plus malformed/ignored counts and parse rate."""
+        parser = self._parser
+        stamp = time.monotonic() if now is None else now
+        stats = parser.stats
+        parsed = int(stats.parsed)
+        self._debug_window.append((stamp, parsed))
+        while len(self._debug_window) > 1 and stamp - self._debug_window[0][0] > 5.0:
+            self._debug_window.popleft()
+        first_t, first_count = self._debug_window[0]
+        span = stamp - first_t
+        rate = (parsed - first_count) / span if span > 0.25 else 0.0
+        recent = list(parser.recent)
+        return {
+            "available": True,
+            "lines": [{"kind": kind, "text": text} for kind, text in recent[-20:]],
+            "line_count": int(stats.lines),
+            "parsed": parsed,
+            "malformed": int(stats.malformed),
+            "ignored": int(stats.ignored),
+            "rate_hz": round(rate, 1),
+            "last_error": stats.last_error,
+        }
+
+    def _push_item(self, msg_type: str, key: str, value: object) -> None:
         assert self._queue is not None
         try:
-            self._queue.put_nowait(data)
+            self._queue.put_nowait((msg_type, key, value))
         except asyncio.QueueFull:
             self.stats.queue_overflows += 1
 
-    async def run(self, on_frames) -> None:
-        """Read until stopped, calling ``on_frames(list[Frame])`` per chunk."""
+    def _push(self, port: str, data: bytes) -> None:
+        self._push_item("data", port, data)
+
+    async def run(
+        self, on_lines, on_disconnect=None, on_scan=None, on_rx_activity=None
+    ) -> None:
+        """Read until stopped, calling ``on_lines(items, port)`` per chunk."""
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue(maxsize=512)
         self._thread = threading.Thread(target=self._reader_thread, name="serial", daemon=True)
         self._thread.start()
 
-        parser = self._make_parser()
-        gate = HelloGate()
-        gate.opened(time.monotonic())
-
         try:
             while not self._stop.is_set():
                 try:
-                    data = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+                    msg_type, key, value = await asyncio.wait_for(self._queue.get(), timeout=0.5)
                 except TimeoutError:
-                    if gate.timed_out(time.monotonic()):
-                        LOG.warning("no HELLO record yet; is the RX board running?")
-                        gate.opened(time.monotonic())
                     continue
 
-                frames = parser.feed(data)
-                self.stats.parser_errors = parser.stats.errors
-                if not self._binary:
-                    self.stats.boot_bytes_discarded += parser.stats.bytes_discarded
-                if frames:
-                    self.stats.frames = parser.stats.frames
-                    self.stats.csi_frames = parser.stats.csi_frames
-                    if gate.observe(frames):
-                        self.stats.last_hello = gate.hello
-                        self.stats.hellos += 1
-                    await on_frames(frames)
+                if msg_type == "event":
+                    if key == "disconnected" and on_disconnect is not None:
+                        self._parser.reset()
+                        await on_disconnect(value)
+                    elif key == "port_error" and on_disconnect is not None:
+                        await on_disconnect(value)
+                    elif key == "scan" and on_scan is not None and isinstance(value, dict):
+                        await on_scan(value)
+                    continue
+
+                port = key
+                data = value
+                assert isinstance(data, bytes)
+                prev_c = self._parser.stats.c_lines
+                items = self._parser.feed(data)
+                self.stats.parser_errors = self._parser.stats.malformed
+                if self._parser.stats.c_lines > prev_c and on_rx_activity is not None:
+                    await on_rx_activity(port)
+                if items:
+                    self.stats.lines += len(items)
+                await on_lines(items, port)
         finally:
             self._stop.set()
 
@@ -228,26 +296,10 @@ class SerialReader:
             self._thread.join(timeout=3.0)
 
 
-def expected_frame_bytes(rate_hz: float) -> int:
-    """Wire bytes per second for the configured rate, for the headroom check."""
-    return int(
-        round(rate_hz * contracts.frame_overhead(contracts.CSI_HEADER_SIZE + contracts.CSI_BYTES))
-    )
-
-
-def headroom_fraction(rate_hz: float, baud: int = 921600) -> float:
-    """Share of the theoretical 8N1 capacity the CSI stream occupies."""
-    capacity = baud / 10.0
-    return expected_frame_bytes(rate_hz) / capacity if capacity else 0.0
-
-
 __all__ = [
-    "HelloGate",
+    "RETRY_INTERVAL_S",
     "ReaderStats",
     "SerialReader",
-    "discover_ports",
-    "expected_frame_bytes",
-    "headroom_fraction",
     "open_serial",
     "serial_kwargs",
 ]

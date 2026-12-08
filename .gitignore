@@ -41,3 +41,7 @@ node_modules/
 
 # Local databases (the archived prototype shipped one)
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.bak

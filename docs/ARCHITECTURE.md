@@ -5,11 +5,15 @@ Wi-Fi link; the Pi does the parsing, the statistics, the models and the dashboar
 
 ```
 TX (ESP-NOW, HT20, MCS0, fixed channel)
-   │  broadcast, no encryption
+   │  unicast to the RX MAC (broadcast optional), no encryption
    ▼
 RX (CSI callback: memcpy into a queue item and return; writer task frames UART)
    │  USB-UART, 921600 8N1, [0xA5 0x5A][ver][type][len][payload][CRC16]
    ▼
+laptop Wi-Fi scan (netsh/nmcli)  ─┐
+                                  ├─►  environment.merge ─► aps[] (match table)
+RX Wi-Fi scan (ATSCAN -> SCAN)  ──┘
+
 serial_reader  ──►  protocol.FrameParser  ──►  recorder (frames.bin + meta.json)
    │                      │
    │                      ├──► replay (tools/replay.py, M3)
@@ -37,8 +41,10 @@ serial_reader  ──►  protocol.FrameParser  ──►  recorder (frames.bin 
 | `backend/presence.py` | empty-room baseline, adaptive threshold, hysteresis, motion score 0-100 | need training data |
 | `backend/spatial_model.py` | Mode A grid regression, per-cell confidence, dead zones with advice | claim a position |
 | `backend/security.py` | AP rules against the authorized set, stable alerts, evidence text | claim proof of attack |
+| `backend/wifi_scanner.py` | laptop scan via netsh/nmcli, pure parsers, percentage-to-dBm estimate | invent a network when a scan fails |
+| `backend/environment.py` | merge two scans per BSSID, name why a row is one-sided | merge by SSID |
 | `backend/simulator.py` | deterministic physics + scripted scenario + deliberate faults, emitting real `CsiFrame`s | emit `source="live"` |
-| `backend/state.py` | rolling window, link stats, presence/security/heatmap assembly, one snapshot | fabricate a field it has no evidence for |
+| `backend/state.py` | rolling window, link stats, presence/security/heatmap assembly, two scan views, one snapshot | fabricate a field it has no evidence for |
 | `backend/link_stats.py` | pps and loss from sequence numbers, TX-reboot detection | subtract two boards' clocks |
 | `backend/serial_reader.py` | open the RX port without DTR/RTS resets, resync through the boot banner, gate on HELLO, reconnect with backoff | trust bytes before HELLO |
 | `backend/recorder.py` | exclusive append-only session (`frames.bin` + `meta.json`) with source, firmware and config | overwrite an existing session |

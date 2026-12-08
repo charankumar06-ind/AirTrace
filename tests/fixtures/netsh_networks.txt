@@ -1,0 +1,47 @@
+Interface name : Wi-Fi
+There are 5 networks currently visible.
+
+SSID 1 : HomeNet
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : aa:bb:cc:dd:ee:ff
+         Signal             : 91%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 6
+    BSSID 2                 : aa:bb:cc:dd:ee:01
+         Signal             : 70%
+         Radio type         : 802.11ac
+         Band               : 5 GHz
+         Channel            : 44
+
+SSID 3 : CafeOpen
+    Network type            : Infrastructure
+    Authentication          : Open
+    Encryption              : None
+    BSSID 1                 : 11:22:33:44:55:66
+         Signal             : 40%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 11
+
+SSID 4 :
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : 66:77:88:99:aa:bb
+         Signal             : 20%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 1
+
+SSID 5 : GuestNet
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : aa:bb:cc:dd:ee:02
+         Signal             : 55%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 8
