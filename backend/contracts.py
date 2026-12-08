@@ -39,7 +39,7 @@ def signal_pct(dbm: float) -> int:
 # WebSocket / REST contract
 # --------------------------------------------------------------------------- #
 
-WS_SCHEMA_VERSION = 7
+WS_SCHEMA_VERSION = 8
 
 WS_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "schema_version",
@@ -58,6 +58,7 @@ WS_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "settings",
     "devices",
     "wifi",
+    "sources",
     "debug",
     "health",
     "saved_at",
@@ -97,6 +98,9 @@ REST_ENDPOINTS: tuple[str, ...] = (
     "/api/settings",
     "/api/simulate/impairment",
     "/api/simulate/position",
+    "/api/surveys",
+    "/api/surveys/{survey_id}",
+    "/api/models",
     "/api/version",
 )
 

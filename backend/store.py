@@ -119,6 +119,84 @@ CREATE TABLE IF NOT EXISTS survey_points (
     migrated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_points_source ON survey_points(source, ts);
+
+-- Schema 8: a survey is the unit of comparison. One survey = one source and one
+-- network (BSSID) or one link. The room is shared by every survey in it.
+CREATE TABLE IF NOT EXISTS surveys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'esp_now_link',
+    ssid TEXT NOT NULL DEFAULT '',
+    bssid TEXT NOT NULL DEFAULT 'all',
+    channel INTEGER,
+    band TEXT NOT NULL DEFAULT '2.4',
+    anchor_known INTEGER NOT NULL DEFAULT 0,
+    anchor_x REAL,
+    anchor_y REAL,
+    anchor_height_m REAL,
+    rx_mac TEXT,
+    tx_mac TEXT,
+    tx_power_qdbm INTEGER,
+    rx_firmware TEXT,
+    tx_firmware TEXT,
+    tx_height_m REAL,
+    room_length_m REAL,
+    room_breadth_m REAL,
+    room_json TEXT,
+    cfg_history TEXT NOT NULL DEFAULT '[]',
+    model TEXT NOT NULL DEFAULT '',
+    model_params TEXT NOT NULL DEFAULT '{}',
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS models (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    survey_id INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    trained_at REAL NOT NULL,
+    n_spots INTEGER NOT NULL DEFAULT 0,
+    dataset_hash TEXT NOT NULL DEFAULT '',
+    metrics TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_models_survey ON models(survey_id, trained_at);
+
+CREATE TABLE IF NOT EXISTS raw_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    survey_id INTEGER,
+    created_at REAL NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    lines INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_raw_logs_survey ON raw_logs(survey_id);
+
+-- One row per window (ROUTER) or per packet (LINK): the tidy training dataset.
+CREATE TABLE IF NOT EXISTS measurements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    survey_id INTEGER NOT NULL,
+    spot_id INTEGER,
+    ts REAL NOT NULL,
+    laptop_time TEXT NOT NULL DEFAULT '',
+    rx_ms INTEGER,
+    tx_ms INTEGER,
+    mean_dbm REAL,
+    min_dbm REAL,
+    max_dbm REAL,
+    count INTEGER,
+    link_rssi INTEGER,
+    seq INTEGER,
+    flags TEXT NOT NULL DEFAULT '[]',
+    mode TEXT,
+    channel INTEGER,
+    tx_power_qdbm INTEGER,
+    cfg_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_measurements_survey ON measurements(survey_id, ts);
+CREATE INDEX IF NOT EXISTS idx_measurements_spot ON measurements(spot_id);
 """
 
 
@@ -135,6 +213,7 @@ class Store:
         with self._lock:
             self._connection.executescript(SCHEMA)
             self._migrate()
+            self._migrate_surveys()
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.commit()
 
@@ -176,6 +255,344 @@ class Store:
                 self._connection.execute(
                     f"ALTER TABLE cell_measurements ADD COLUMN {col_name} {col_type}"
                 )
+
+        point_cols = {
+            row["name"]
+            for row in self._connection.execute("PRAGMA table_info(survey_points)").fetchall()
+        }
+        if "survey_id" not in point_cols:
+            self._connection.execute("ALTER TABLE survey_points ADD COLUMN survey_id INTEGER")
+        if "source_type" not in point_cols:
+            self._connection.execute(
+                "ALTER TABLE survey_points ADD COLUMN source_type TEXT NOT NULL"
+                " DEFAULT 'esp_now_link'"
+            )
+        if "flags" not in point_cols:
+            self._connection.execute(
+                "ALTER TABLE survey_points ADD COLUMN flags TEXT NOT NULL DEFAULT '[]'"
+            )
+
+    def _migrate_surveys(self) -> int:
+        """v7 -> v8: existing single-survey data becomes the first survey.
+
+        Runs from ``__init__`` while the lock is already held, so it must not
+        take it again (``threading.Lock`` is not reentrant).
+        Nothing is deleted: points keep their rows and gain the survey id.
+        """
+        orphans = int(
+            self._connection.execute(
+                "SELECT COUNT(*) FROM survey_points WHERE survey_id IS NULL"
+            ).fetchone()[0]
+        )
+        if orphans == 0:
+            return 0
+        existing = self._connection.execute(
+            "SELECT id FROM surveys ORDER BY id LIMIT 1"
+        ).fetchone()
+        now = time.time()
+        if existing is None:
+            room_row = self._connection.execute(
+                "SELECT payload FROM room_shapes WHERE source = 'live'"
+            ).fetchone()
+            room_json = room_row[0] if room_row is not None else None
+            cur = self._connection.execute(
+                "INSERT INTO surveys (created_at, updated_at, label, source_type, ssid,"
+                " bssid, band, notes, room_json)"
+                " VALUES (?, ?, ?, 'esp_now_link', '', 'all', '2.4', ?, ?)",
+                (
+                    now,
+                    now,
+                    "Existing ESP-NOW survey",
+                    "Migrated from the single-survey database (schema 7).",
+                    room_json,
+                ),
+            )
+            survey_id = int(cur.lastrowid or 1)
+        else:
+            survey_id = int(existing[0])
+        self._connection.execute(
+            "UPDATE survey_points SET survey_id = ? WHERE survey_id IS NULL", (survey_id,)
+        )
+        self._connection.commit()
+        return orphans
+
+    # -- surveys ----------------------------------------------------------- #
+
+    SURVEY_FIELDS: tuple[str, ...] = (
+        "label",
+        "source_type",
+        "ssid",
+        "bssid",
+        "channel",
+        "band",
+        "anchor_known",
+        "anchor_x",
+        "anchor_y",
+        "anchor_height_m",
+        "rx_mac",
+        "tx_mac",
+        "tx_power_qdbm",
+        "rx_firmware",
+        "tx_firmware",
+        "tx_height_m",
+        "room_length_m",
+        "room_breadth_m",
+        "room_json",
+        "cfg_history",
+        "model",
+        "model_params",
+        "notes",
+    )
+
+    def create_survey(self, fields: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        payload: dict[str, Any] = {name: fields.get(name) for name in self.SURVEY_FIELDS}
+        for key in ("cfg_history", "model_params"):
+            value = payload.get(key)
+            default: Any = [] if key == "cfg_history" else {}
+            payload[key] = json.dumps(value if value is not None else default)
+        # room_json may arrive as a dict from the API; store it as JSON text.
+        if isinstance(payload.get("room_json"), (dict, list)):
+            payload["room_json"] = json.dumps(payload["room_json"])
+        for key, default in (
+            ("label", ""),
+            ("source_type", "esp_now_link"),
+            ("ssid", ""),
+            ("bssid", "all"),
+            ("band", "2.4"),
+            ("model", ""),
+            ("notes", ""),
+        ):
+            if payload.get(key) is None:
+                payload[key] = default
+        if payload.get("anchor_known") is None:
+            payload["anchor_known"] = 0
+        names = ["created_at", "updated_at", *self.SURVEY_FIELDS]
+        values = [now, now, *[payload[name] for name in self.SURVEY_FIELDS]]
+        columns = ", ".join(names)
+        marks = ", ".join("?" for _ in names)
+        with self._lock:
+            cur = self._connection.execute(
+                f"INSERT INTO surveys ({columns}) VALUES ({marks})", values
+            )
+            self._connection.commit()
+            survey_id = int(cur.lastrowid or 0)
+        return self.get_survey(survey_id) or {"id": survey_id, **payload}
+
+    def update_survey(self, survey_id: int, patch: dict[str, Any]) -> dict[str, Any] | None:
+        updates = {name: patch[name] for name in self.SURVEY_FIELDS if name in patch}
+        if not updates:
+            return self.get_survey(survey_id)
+        for key in ("cfg_history", "model_params"):
+            if key in updates and not isinstance(updates[key], str):
+                updates[key] = json.dumps(updates[key])
+        assignments = ", ".join(f"{name} = ?" for name in updates)
+        with self._lock:
+            self._connection.execute(
+                f"UPDATE surveys SET {assignments}, updated_at = ? WHERE id = ?",
+                (*updates.values(), time.time(), int(survey_id)),
+            )
+            self._connection.commit()
+        return self.get_survey(survey_id)
+
+    def get_survey(self, survey_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM surveys WHERE id = ?", (int(survey_id),)
+            ).fetchone()
+        return None if row is None else self._survey_row(dict(row))
+
+    def list_surveys(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute("SELECT * FROM surveys ORDER BY id").fetchall()
+        return [self._survey_row(dict(row)) for row in rows]
+
+    def latest_survey(self) -> dict[str, Any] | None:
+        surveys = self.list_surveys()
+        return surveys[-1] if surveys else None
+
+    @staticmethod
+    def _survey_row(row: dict[str, Any]) -> dict[str, Any]:
+        for key in ("cfg_history", "model_params", "room_json"):
+            raw = row.get(key)
+            if isinstance(raw, str) and raw:
+                try:
+                    row[key] = json.loads(raw)
+                except json.JSONDecodeError:
+                    row[key] = None
+            elif raw is None:
+                row[key] = [] if key == "cfg_history" else ({} if key == "model_params" else None)
+        row["anchor_known"] = bool(row.get("anchor_known"))
+        return row
+
+    # -- models ------------------------------------------------------------ #
+
+    def save_model(self, row: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cur = self._connection.execute(
+                "INSERT INTO models (survey_id, type, params, trained_at, n_spots,"
+                " dataset_hash, metrics) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(row["survey_id"]),
+                    str(row["type"]),
+                    json.dumps(row.get("params") or {}),
+                    float(row.get("trained_at", time.time())),
+                    int(row.get("n_spots", 0)),
+                    str(row.get("dataset_hash", "")),
+                    json.dumps(row.get("metrics") or {}),
+                ),
+            )
+            self._connection.commit()
+            model_id = int(cur.lastrowid or 0)
+        return self.get_model(model_id) or {"id": model_id, **row}
+
+    def get_model(self, model_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM models WHERE id = ?", (int(model_id),)
+            ).fetchone()
+        return None if row is None else self._model_row(dict(row))
+
+    def list_models(self, survey_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if survey_id is None:
+                rows = self._connection.execute(
+                    "SELECT * FROM models ORDER BY trained_at DESC"
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT * FROM models WHERE survey_id = ? ORDER BY trained_at DESC",
+                    (int(survey_id),),
+                ).fetchall()
+        return [self._model_row(dict(row)) for row in rows]
+
+    @staticmethod
+    def _model_row(row: dict[str, Any]) -> dict[str, Any]:
+        for key in ("params", "metrics"):
+            raw = row.get(key)
+            if isinstance(raw, str) and raw:
+                try:
+                    row[key] = json.loads(raw)
+                except json.JSONDecodeError:
+                    row[key] = {}
+        return row
+
+    # -- raw serial logs --------------------------------------------------- #
+
+    def record_raw_log(self, row: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cur = self._connection.execute(
+                "INSERT INTO raw_logs (survey_id, created_at, path, sha256, bytes, lines)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    row.get("survey_id"),
+                    float(row.get("created_at", time.time())),
+                    str(row["path"]),
+                    str(row.get("sha256", "")),
+                    int(row.get("bytes", 0)),
+                    int(row.get("lines", 0)),
+                ),
+            )
+            self._connection.commit()
+            log_id = int(cur.lastrowid or 0)
+        return {"id": log_id, **row}
+
+    def list_raw_logs(self, survey_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if survey_id is None:
+                rows = self._connection.execute(
+                    "SELECT * FROM raw_logs ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT * FROM raw_logs WHERE survey_id = ? ORDER BY id DESC",
+                    (int(survey_id),),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- measurements (tidy training dataset) ------------------------------- #
+
+    MEASUREMENT_FIELDS: tuple[str, ...] = (
+        "survey_id",
+        "spot_id",
+        "ts",
+        "laptop_time",
+        "rx_ms",
+        "tx_ms",
+        "mean_dbm",
+        "min_dbm",
+        "max_dbm",
+        "count",
+        "link_rssi",
+        "seq",
+        "flags",
+        "mode",
+        "channel",
+        "tx_power_qdbm",
+        "cfg_id",
+    )
+
+    def add_measurements(self, rows: Iterable[dict[str, Any]]) -> int:
+        payload = []
+        for row in rows:
+            flags = row.get("flags") or []
+            payload.append(
+                (
+                    int(row["survey_id"]),
+                    row.get("spot_id"),
+                    float(row.get("ts", time.time())),
+                    str(row.get("laptop_time", "")),
+                    row.get("rx_ms"),
+                    row.get("tx_ms"),
+                    row.get("mean_dbm"),
+                    row.get("min_dbm"),
+                    row.get("max_dbm"),
+                    row.get("count"),
+                    row.get("link_rssi"),
+                    row.get("seq"),
+                    json.dumps(flags if not isinstance(flags, str) else json.loads(flags)),
+                    row.get("mode"),
+                    row.get("channel"),
+                    row.get("tx_power_qdbm"),
+                    row.get("cfg_id"),
+                )
+            )
+        if not payload:
+            return 0
+        with self._lock:
+            self._connection.executemany(
+                f"INSERT INTO measurements ({', '.join(self.MEASUREMENT_FIELDS)})"
+                f" VALUES ({', '.join('?' for _ in self.MEASUREMENT_FIELDS)})",
+                payload,
+            )
+            self._connection.commit()
+        return len(payload)
+
+    def list_measurements(self, survey_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM measurements WHERE survey_id = ? ORDER BY ts, id",
+                (int(survey_id),),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            raw = item.get("flags")
+            if isinstance(raw, str) and raw:
+                try:
+                    item["flags"] = json.loads(raw)
+                except json.JSONDecodeError:
+                    item["flags"] = []
+            out.append(item)
+        return out
+
+    def clear_measurements(self, survey_id: int) -> int:
+        with self._lock:
+            cur = self._connection.execute(
+                "DELETE FROM measurements WHERE survey_id = ?", (int(survey_id),)
+            )
+            self._connection.commit()
+        return int(cur.rowcount or 0)
 
     # -- samples ---------------------------------------------------------- #
 
@@ -232,11 +649,27 @@ class Store:
             "duration_s",
             "note",
             "migrated",
+            "survey_id",
+            "source_type",
+            "flags",
         )
-        payload = [
-            row.get(name, "" if name in ("note", "timestamp", "source") else None)
-            for name in columns
-        ]
+        survey_id = row.get("survey_id")
+        if survey_id is None:
+            latest = self.latest_survey()
+            survey_id = latest["id"] if latest is not None else None
+        flags = row.get("flags") or []
+        payload: list[Any] = []
+        for name in columns:
+            if name == "survey_id":
+                payload.append(survey_id)
+            elif name == "source_type":
+                payload.append(row.get("source_type") or "esp_now_link")
+            elif name == "flags":
+                payload.append(flags if isinstance(flags, str) else json.dumps(flags))
+            elif name in ("note", "timestamp", "source"):
+                payload.append(row.get(name, ""))
+            else:
+                payload.append(row.get(name))
         with self._lock:
             if replace_id is not None:
                 placeholders = ", ".join(f"{name} = ?" for name in columns)

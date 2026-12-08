@@ -16,10 +16,22 @@ from typing import Any
 
 import numpy as np
 
-from backend import contracts
+from backend import contracts, sources
 from backend.config import AppConfig, SerialConfig
 from backend.devices import DeviceTable
-from backend.lines import DeviceStatsLine, ErrorLine, HelloLine, LinkSummary, TxStatsLine
+from backend.lines import (
+    AckLine,
+    ApScanLine,
+    CfgRxLine,
+    CfgTxLine,
+    DeviceStatsLine,
+    ErrorLine,
+    HelloLine,
+    LinkSummary,
+    RouterWindow,
+    TxStatsLine,
+    TxStatusLine,
+)
 from backend.store import Store
 from backend.survey_v6 import SurveyV6
 
@@ -71,6 +83,19 @@ class RuntimeState:
         self._started_t: float | None = None
         self._serial_disconnected: bool = False
         self.last_rx_port: str | None = self._load_last_rx_port()
+
+        # v4 protocol: the TX status line, both live adapters and the laptop scan.
+        self.tx_monitor: sources.TxMonitor = sources.TxMonitor()
+        self.router_source: sources.RouterProbeAdapter = sources.RouterProbeAdapter(
+            self.tx_monitor
+        )
+        self.link_source: sources.EspNowLinkAdapter = sources.EspNowLinkAdapter(self.tx_monitor)
+        self.laptop_source: sources.LaptopScanAdapter = sources.LaptopScanAdapter()
+        self.config_session: sources.ConfigSession = sources.ConfigSession()
+        self.rx_config: dict[str, Any] = {"mode": None, "channel": None, "bssid": None,
+                                           "cfg_id": None, "tx_heard": None}
+        self.rx_firmware: str | None = None
+        self.tx_firmware: str | None = None
 
     def _load_last_rx_port(self) -> str | None:
         try:
@@ -142,6 +167,10 @@ class RuntimeState:
             self._serial_disconnected = False
             if isinstance(item, HelloLine):
                 self.devices.observe_hello(item, now, active_port)
+                if item.role == "RX":
+                    self.rx_firmware = item.firmware
+                else:
+                    self.tx_firmware = item.firmware
                 if (
                     item.role == "RX"
                     and self.source == contracts.SOURCE_LIVE
@@ -159,9 +188,38 @@ class RuntimeState:
                 self.devices.observe_tx_stats(item, now, active_port)
             elif isinstance(item, ErrorLine):
                 self.devices.observe_error(item, now)
+            elif isinstance(item, RouterWindow):
+                # ROUTER mode: one weighted window, never a count=0 window.
+                for sample in self.router_source.feed(item, now):
+                    self.survey.add(now, float(sample.rssi_dbm), sample.meta.get("tx_mac"))
+            elif isinstance(item, TxStatusLine):
+                self.tx_monitor.feed(item, now)
+                self.router_source.feed(item, now)
+                self.link_source.feed(item, now)
+                self.config_session.on_line(item, now)
+            elif isinstance(item, ApScanLine):
+                self.laptop_source.feed(item, now)
+            elif isinstance(item, AckLine):
+                self.config_session.on_line(item, now)
+                if item.command == "SCAN" and item.value == "start":
+                    self.laptop_source.begin(now)
+                elif item.command == "SCAN" and item.value == "done":
+                    self.laptop_source.finish(now)
+            elif isinstance(item, CfgRxLine):
+                self.rx_config = {
+                    "mode": item.mode,
+                    "channel": item.channel,
+                    "bssid": item.bssid,
+                    "cfg_id": item.cfg_id,
+                    "tx_heard": item.tx_heard,
+                }
+                self.config_session.on_line(item, now)
+            elif isinstance(item, CfgTxLine):
+                pass
             elif isinstance(item, LinkSummary):
                 self.devices.observe_rx_activity(active_port, now)
                 self.devices.observe_packet(item, now)
+                self.link_source.feed(item, now)
                 if not self.devices.is_selected(item.src_mac):
                     continue
                 self._last_selected_pkt_t = now
@@ -186,6 +244,27 @@ class RuntimeState:
         self._serial_disconnected = True
         self._last_selected_pkt_t = None
         self._last_rssi = None
+
+    def sources_snapshot(self, now: float) -> dict[str, Any]:
+        """Health of every v4 source, plus the RX configuration and the handshake."""
+        return {
+            "router": self.router_source.health(now),
+            "link": self.link_source.health(now),
+            "laptop": self.laptop_source.health(now),
+            "rx_config": dict(self.rx_config),
+            "config": self.config_session.as_dict(),
+            "tx": {
+                "state": self.tx_monitor.state,
+                "mode": self.tx_monitor.mode,
+                "channel": self.tx_monitor.channel,
+                "cfg_id": self.tx_monitor.cfg_id,
+                "tx_power_qdbm": self.tx_monitor.tx_power_qdbm,
+                "link_rssi": self.tx_monitor.link_rssi,
+                "age_s": self.tx_monitor.age_s(now),
+                "link_trend": self.tx_monitor.link_trend(),
+            },
+            "firmware": {"rx": self.rx_firmware, "tx": self.tx_firmware},
+        }
 
     def set_debug(self, payload: dict[str, object]) -> None:
         self._debug = dict(payload)
@@ -444,6 +523,7 @@ class RuntimeState:
             **survey,
             "devices": devices,
             "wifi": self._wifi_summary,
+            "sources": self.sources_snapshot(now),
             "debug": self._debug,
             "health": {
                 "serial": self.source,

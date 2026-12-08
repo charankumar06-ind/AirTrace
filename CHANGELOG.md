@@ -2,6 +2,26 @@
 
 All notable changes to AirTrace. Dates are the dates the work was done.
 
+## 9.0.0 - P1: protocol v4, parser, adapters, fake board, schema 8
+
+Firmware v4 is **NOT TESTED ON HARDWARE**. The RX gains a command parser, NVS
+settings, the ATC1 config beacon, `SCAN` and `T`/`R` lines; the TX learns its
+configuration from the beacon and summarises a router's beacons in ROUTER mode.
+Every line and every assumption is in `docs/PROTOCOL.md`.
+
+* Parser for `CFG`, `R`, `T`, `A`, `ACK`, with the SSID kept as the rest of the
+  line (commas and UTF-8 survive) and malformed lines counted, never raised.
+* `backend/sources.py`: `tx_probe_router`, `esp_now_link` and `laptop_scan`
+  adapters, the health vocabulary (`TX searching`, `Router not heard at this
+  spot`, ...) and the MODE/CH/BSSID handshake state machine.
+* `backend/fake_board.py`: scripted RX board with an awkward scan list, the
+  `cfg_id` echo, and link-loss / router-not-heard / config-not-acked episodes.
+* Schema 8: `surveys`, `models`, `measurements`, `raw_logs`; existing points
+  migrate into a first survey and nothing is deleted.
+* `backend/rawlog.py`: gzipped raw serial log with laptop timestamps.
+* `/api/surveys`, `/api/surveys/{id}`, `/api/surveys/{id}` PATCH and
+  `/api/models`; the WS snapshot (schema 8) gains `sources`.
+
 ## 6.0.0 - 2026-12-07 (WS Schema 7)
 
 The grid survey is gone. Room outline (polygon) + free recorded points + a smooth,

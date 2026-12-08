@@ -172,5 +172,5 @@ def test_snapshot_has_every_documented_key(client):
     from backend.contracts import WS_TOP_LEVEL_KEYS
 
     assert set(snapshot) == set(WS_TOP_LEVEL_KEYS)
-    assert snapshot["schema_version"] == 7
+    assert snapshot["schema_version"] == 8  # bumped by schema 8 (surveys)
     assert snapshot["source"] == "simulated"

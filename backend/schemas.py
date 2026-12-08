@@ -90,6 +90,44 @@ class SimPositionRequest(_Strict):
     y: float
 
 
+# -- surveys (schema 8) ------------------------------------------------------ #
+
+
+class SurveyCreateRequest(_Strict):
+    """A survey is one source and one network (BSSID) or one link."""
+
+    source_type: Literal["tx_probe_router", "esp_now_link", "laptop_scan"] = "tx_probe_router"
+    ssid: str = Field(default="", max_length=64)
+    bssid: str = Field(default="all", max_length=32)
+    channel: int | None = Field(default=None, ge=1, le=196)
+    band: str = Field(default="2.4", max_length=8)
+    anchor_known: bool = False
+    anchor_x: float | None = None
+    anchor_y: float | None = None
+    anchor_height_m: float | None = Field(default=None, ge=0, le=10)
+    tx_height_m: float | None = Field(default=None, ge=0, le=10)
+    label: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _anchor_needs_a_position(self) -> SurveyCreateRequest:
+        if self.anchor_known and (self.anchor_x is None or self.anchor_y is None):
+            raise ValueError("A known anchor needs x and y.")
+        return self
+
+
+class SurveyPatchRequest(_Strict):
+    label: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=500)
+    anchor_known: bool | None = None
+    anchor_x: float | None = None
+    anchor_y: float | None = None
+    anchor_height_m: float | None = Field(default=None, ge=0, le=10)
+    tx_height_m: float | None = Field(default=None, ge=0, le=10)
+    model: str | None = Field(default=None, max_length=40)
+    model_params: dict[str, Any] | None = None
+
+
 # -- Wi-Fi networks --------------------------------------------------------- #
 
 
@@ -124,6 +162,7 @@ REQUIRED_SNAPSHOT_KEYS = (
     "analysis",
     "devices",
     "wifi",
+    "sources",
     "debug",
     "health",
 )

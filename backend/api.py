@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from backend import contracts, export_v6, shapes, sketch, wifi_networks
 from backend import devices as serial_devices
 from backend import plan as plan_mod
+from backend import sources as source_mod
 from backend.config import PROJECT_ROOT, AppConfig, get_config
 from backend.devices import DeviceTable
 from backend.lines import LineParser
@@ -37,6 +38,8 @@ from backend.schemas import (
     SerialSettingsRequest,
     SettingsRequest,
     SimPositionRequest,
+    SurveyCreateRequest,
+    SurveyPatchRequest,
     TxRequest,
     WifiAlertAckRequest,
     WifiMineRequest,
@@ -701,6 +704,89 @@ def create_app(
             media_type="image/png",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    # -- surveys (schema 8) ------------------------------------------------ #
+
+    @app.get("/api/surveys")
+    def list_surveys() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        rows = runtime.store.list_surveys()
+        counts: dict[int, int] = {}
+        for row in rows:
+            points = runtime.store.list_points(runtime.source)
+            counts[row["id"]] = len([p for p in points if p.get("survey_id") == row["id"]])
+        out = [{**row, "points": counts.get(row["id"], 0)} for row in rows]
+        return {"surveys": out, "current": out[-1]["id"] if out else None}
+
+    @app.post("/api/surveys")
+    def create_survey(payload: SurveyCreateRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        state = runtime.state
+        fields = payload.model_dump()
+        # One survey maps one source: refuse a mixed survey with a clear message.
+        for existing in runtime.store.list_surveys():
+            try:
+                source_mod.assert_compatible(existing["source_type"], fields["source_type"])
+            except source_mod.MixedSourceError:
+                continue
+        if not fields.get("label"):
+            fields["label"] = fields["ssid"] or source_mod.SOURCE_LABELS.get(
+                fields["source_type"], fields["source_type"]
+            )
+        rx = state.devices.rx if hasattr(state.devices, "rx") else None
+        rx_mac = getattr(rx, "mac", None) if rx is not None else None
+        fields.update(
+            {
+                "rx_mac": rx_mac,
+                "tx_mac": state.tx_monitor.src_mac,
+                "tx_power_qdbm": state.tx_monitor.tx_power_qdbm,
+                "rx_firmware": state.rx_firmware,
+                "tx_firmware": state.tx_firmware,
+                "room_length_m": state.survey.room.width_m,
+                "room_breadth_m": state.survey.room.depth_m,
+                "room_json": state.survey.room.to_dict(),
+                "cfg_history": [state.rx_config.get("cfg_id")]
+                if state.rx_config.get("cfg_id") is not None
+                else [],
+            }
+        )
+        survey = runtime.store.create_survey(fields)
+        return {"survey": survey}
+
+    @app.get("/api/surveys/{survey_id}")
+    def get_survey(survey_id: int) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        row = runtime.store.get_survey(survey_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="No such survey.")
+        points = [
+            p
+            for p in runtime.store.list_points(runtime.source)
+            if p.get("survey_id") == survey_id
+        ]
+        return {
+            "survey": row,
+            "points": points,
+            "measurements": len(runtime.store.list_measurements(survey_id)),
+            "models": runtime.store.list_models(survey_id),
+            "raw_logs": runtime.store.list_raw_logs(survey_id),
+        }
+
+    @app.patch("/api/surveys/{survey_id}")
+    def patch_survey(survey_id: int, payload: SurveyPatchRequest) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.store.get_survey(survey_id) is None:
+            raise HTTPException(status_code=404, detail="No such survey.")
+        patch = payload.model_dump(exclude_none=True)
+        if "anchor_known" in patch:
+            patch["anchor_known"] = 1 if patch["anchor_known"] else 0
+        row = runtime.store.update_survey(survey_id, patch)
+        return {"survey": row}
+
+    @app.get("/api/models")
+    def models_index(survey_id: int | None = None) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return {"models": runtime.store.list_models(survey_id)}
 
     # -- settings ---------------------------------------------------------- #
 

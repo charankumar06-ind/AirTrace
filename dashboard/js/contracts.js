@@ -2,8 +2,8 @@
 // Source of truth: backend/contracts.py.
 // Regenerate with: python tasks.py contracts
 
-export const SCHEMA_VERSION = 7;
-export const WS_TOP_LEVEL_KEYS = ["schema_version", "ts", "source", "status", "link", "tx", "room", "points", "recording", "last_result", "heatmap", "analysis", "suggest", "settings", "devices", "wifi", "debug", "health", "saved_at"];
+export const SCHEMA_VERSION = 8;
+export const WS_TOP_LEVEL_KEYS = ["schema_version", "ts", "source", "status", "link", "tx", "room", "points", "recording", "last_result", "heatmap", "analysis", "suggest", "settings", "devices", "wifi", "sources", "debug", "health", "saved_at"];
 export const SOURCES = ["live", "simulated"];
 export const HEATMAP_MIN_DBM = -90;
 export const HEATMAP_MAX_DBM = -35;

@@ -16,6 +16,7 @@ Platforms:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import locale
 import platform
@@ -449,7 +450,10 @@ def scan() -> dict[str, Any]:
             ):
                 result["error"] = f"No Wi-Fi adapter available or WLAN service is off ({msg})."
             elif "location" in lowered or "privacy-location" in lowered:
-                result["error"] = "Windows Location Services are off — Wi-Fi scanning requires location permission."
+                result["error"] = (
+                    "Windows Location Services are off — Wi-Fi scanning "
+                    "requires location permission."
+                )
                 result["location_hint"] = _WINDOWS_LOCATION_HINT
             else:
                 result["error"] = msg
@@ -467,7 +471,8 @@ def scan() -> dict[str, Any]:
                 result["location_hint"] = _WINDOWS_LOCATION_HINT
             else:
                 result["error"] = (
-                    "netsh returned output but no network rows could be parsed; raw output is below."
+                    "netsh returned output but no network rows could be parsed; "
+                    "raw output is below."
                 )
                 result["location_hint"] = _WINDOWS_LOCATION_HINT
         result["networks"] = [_row(row, result["at"]) for row in rows]
@@ -600,7 +605,10 @@ def evaluate_alerts(
                     "id": alert_id,
                     "level": "HIGH",
                     "rule": "mine_open",
-                    "text": f'Your network "{row.get("ssid") or "<hidden>"}" ({row["bssid"]}) is now open.',
+                    "text": (
+                        f'Your network "{row.get("ssid") or "<hidden>"}" '
+                        f'({row["bssid"]}) is now open.'
+                    ),
                     "acknowledged": alert_id in acked,
                 }
             )
@@ -615,7 +623,10 @@ def evaluate_alerts(
                     "id": alert_id,
                     "level": "MEDIUM",
                     "rule": "open_nearby",
-                    "text": f'Unknown open network nearby: "{row.get("ssid") or "<hidden>"}" ({row["bssid"]}).',
+                    "text": (
+                        f'Unknown open network nearby: "{row.get("ssid") or "<hidden>"}" '
+                        f'({row["bssid"]}).'
+                    ),
                     "acknowledged": alert_id in acked,
                 }
             )
@@ -684,10 +695,8 @@ class WifiNetworkService:
     def _save_set(self, key: str, values: set[str]) -> None:
         if self._store is None:
             return
-        try:
+        with contextlib.suppress(Exception):
             self._store.set_setting(key, sorted(values))
-        except Exception:  # noqa: BLE001
-            pass
 
     def set_mine(
         self, ssid: str | None, bssid: str, mine: bool, *, esp_channel: int | None = None

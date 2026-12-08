@@ -62,12 +62,12 @@ class LinkTracker:
             self._restart(seq, now)
             return
 
-        if seq < self._max_seq and seq not in self._missing_seqs:
-            if seq == 0 or (self._max_seq - seq) > REBOOT_JUMP or seq in self._recent:
-                # TX rebooted: reset this source's loss counters instead of booking loss.
-                self.reboots += 1
-                self._restart(seq, now)
-                return
+        rebooted = seq == 0 or (self._max_seq - seq) > REBOOT_JUMP or seq in self._recent
+        if rebooted and seq < self._max_seq and seq not in self._missing_seqs:
+            # TX rebooted: reset this source's loss counters instead of booking loss.
+            self.reboots += 1
+            self._restart(seq, now)
+            return
 
         if seq in self._recent:
             return  # duplicate delivery
