@@ -647,7 +647,13 @@ class SurveyV6:
                 raise ValueError("That point no longer exists.")
         duration = float(seconds) if seconds is not None else self.config.survey.record_seconds
         duration = max(5.0, min(600.0, duration))
-        target = None if target_samples is None else max(1, int(target_samples))
+        # A target below the survey minimum would end the window with too few
+        # readings and reject an otherwise good spot. The minimum wins.
+        target = (
+            None
+            if target_samples is None
+            else max(int(self.config.survey.min_samples), int(target_samples))
+        )
         if target is not None:
             if timeout_s is not None:
                 window_timeout = max(1.0, float(timeout_s))

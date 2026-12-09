@@ -168,6 +168,14 @@ def test_router_mode_loss_is_estimated_from_102_4_ms_beacons() -> None:
     assert accounting["lost"] == 0
 
 
+def test_target_samples_never_go_below_the_survey_minimum(make_survey) -> None:
+    survey = make_survey
+    survey.start_recording(time.monotonic(), 1.0, 1.0, seconds=10, target_samples=1)
+    assert survey.recorder is not None
+    assert survey.recorder.target_samples == survey.config.survey.min_samples
+    survey.cancel(time.monotonic())
+
+
 def test_zero_reading_window_is_no_signal_and_stores_nothing(make_survey) -> None:
     survey = make_survey
     now = time.monotonic()
@@ -192,6 +200,17 @@ def test_port_drop_mid_window_aborts_and_stores_nothing() -> None:
     assert state.survey.last_result["aborted"] is True
     assert "disconnected" in state.survey.last_result["message"]
     assert state.survey.points == []
+    store.close()
+
+
+def test_simulated_mode_is_alive_and_keeps_its_recording() -> None:
+    store = Store(":memory:")
+    state = RuntimeState(load_config(), "simulated", store)
+    assert state.alive_flags(time.monotonic()) == {"tx": True, "rx": True}
+    state.survey.recorder = make_recorder(started=time.monotonic())
+    state.tick(time.monotonic())
+    assert state.survey.recorder is not None
+    state.survey.recorder = None
     store.close()
 
 

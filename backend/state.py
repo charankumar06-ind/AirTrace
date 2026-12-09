@@ -258,6 +258,9 @@ class RuntimeState:
 
     def alive_flags(self, now: float) -> dict[str, bool]:
         """TX and RX liveness from the last 2 s of the v4 line contract."""
+        if self.devices.simulated:
+            # Demo mode has no serial heartbeat: the built-in simulator is the source.
+            return {"tx": True, "rx": True}
         rx_alive = self.devices.rx is not None and self.devices.is_streaming(now)
         tx_alive = self.tx_monitor.heard(now, points.ALIVE_WINDOW_S)
         if not tx_alive and self.router_source.last_window is not None:
