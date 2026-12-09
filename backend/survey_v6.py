@@ -1,17 +1,24 @@
 """The v6 survey: one room polygon, one transmitter, free recorded points.
 
-Owns the active recording window, the point list, and the cached heatmap and
+Owns the active recording window, the point list, the cached heatmap and
 coverage results. Anything that changes points, transmitter or room invalidates
 the caches; the render loop never recomputes the interpolation.
+
+A survey (schema 8) is the unit of work. This class tracks one active survey:
+points, measurement method and the optional dense-grid guide belong to it.
+Reset clears the active survey only; older surveys keep their rows.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
+from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any
 
-from backend import coverage, heatmap
+from backend import coverage, grid_survey, heatmap
 from backend import plan as plan_mod
 from backend import points as points_mod
 from backend.config import AppConfig
@@ -23,6 +30,13 @@ LOG = logging.getLogger("airtrace.survey")
 POINTS_KEY = "points_v6"
 ROOM_KEY = "room_v6"
 TX_KEY = "tx_v6"
+RX_KEY = "rx_v8"
+ACTIVE_SURVEY_KEY = "active_survey_v8"
+GRID_KEY_PREFIX = "grid_v8"
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 class SurveyV6:
@@ -36,6 +50,10 @@ class SurveyV6:
         self.tx_y: float = tx[1]
         self.tx_estimated_m: float | None = tx[2]
         self.tx_placed: bool = tx[3]
+        rx = self._load_rx()
+        self.rx_x: float | None = rx[0]
+        self.rx_y: float | None = rx[1]
+        self.rx_placed: bool = rx[2]
         self.recorder: PointRecorder | None = None
         self.last_result: dict[str, Any] | None = None
         self.last_warning: str | None = None
@@ -43,7 +61,13 @@ class SurveyV6:
         self._analysis: dict[str, Any] | None = None
         self._suggest: dict[str, Any] | None = None
         self._suggest_key: tuple[Any, ...] | None = None
+        self._model_key: tuple[Any, ...] | None = None
         self.points: list[dict[str, Any]] = []
+        self.survey_row: dict[str, Any] | None = None
+        self.active_survey_id: int | None = None
+        self.method: str = "auto"
+        self.method_params: dict[str, Any] = heatmap.normalise_params(None, config)
+        self._ensure_active_survey()
         self.reload_points(migrate=True)
 
     # -- persistence ------------------------------------------------------- #
@@ -76,6 +100,15 @@ class SurveyV6:
                 )
         return (self.config.tx.x, self.config.tx.y, None, False)
 
+    def _load_rx(self) -> tuple[float | None, float | None, bool]:
+        stored = self.store.get_setting(RX_KEY)
+        if isinstance(stored, dict) and stored.get("x") is not None:
+            x = float(stored["x"])
+            y = float(stored["y"])
+            if self.room.contains(x, y, ignore_obstacles=True):
+                return (x, y, True)
+        return (None, None, False)
+
     def _save_room(self) -> None:
         try:
             self.store.set_setting(ROOM_KEY, self.room.to_dict())
@@ -96,12 +129,242 @@ class SurveyV6:
         except Exception as error:  # noqa: BLE001
             LOG.warning("TX persistence failed: %s", error)
 
+    def _save_rx(self) -> None:
+        if self.rx_x is None or self.rx_y is None:
+            return
+        try:
+            self.store.set_setting(RX_KEY, {"x": self.rx_x, "y": self.rx_y})
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("RX persistence failed: %s", error)
+
+    # -- active survey ----------------------------------------------------- #
+
+    def _ensure_active_survey(self) -> None:
+        stored = self.store.get_setting(ACTIVE_SURVEY_KEY)
+        row: dict[str, Any] | None = None
+        if isinstance(stored, (int, float)) or (isinstance(stored, str) and stored.isdigit()):
+            row = self.store.get_survey(int(stored))
+        if row is None:
+            row = self.store.latest_survey()
+        if row is None:
+            row = self._create_survey_row("Survey 1")
+        self._adopt_survey(row)
+
+    def _next_label(self) -> str:
+        try:
+            count = len(self.store.list_surveys())
+        except Exception:  # noqa: BLE001
+            count = 0
+        return f"Survey {count + 1}"
+
+    def _create_survey_row(self, label: str | None = None) -> dict[str, Any]:
+        room = self.room.to_dict()
+        row = self.store.create_survey(
+            {
+                "label": label or self._next_label(),
+                "source_type": "esp_now_link",
+                "room_length_m": room.get("width_m"),
+                "room_breadth_m": room.get("depth_m"),
+                "room_json": room,
+                "notes": "Created automatically by the AirTrace dashboard.",
+            }
+        )
+        return row
+
+    def _adopt_survey(self, row: dict[str, Any]) -> None:
+        self.survey_row = row
+        self.active_survey_id = int(row["id"])
+        try:
+            self.store.set_setting(ACTIVE_SURVEY_KEY, self.active_survey_id)
+        except Exception as error:  # noqa: BLE001
+            LOG.warning("active survey persistence failed: %s", error)
+        self.method = heatmap.normalise_method(str(row.get("model") or "auto"))
+        raw_params = row.get("model_params")
+        self.method_params = heatmap.normalise_params(
+            raw_params if isinstance(raw_params, dict) else None, self.config
+        )
+        self._model_key = None
+
+    def survey_payload(self) -> dict[str, Any]:
+        row = self.survey_row or {}
+        values = [float(point["median_dbm"]) for point in self.points]
+        return {
+            "id": self.active_survey_id,
+            "label": row.get("label") or "",
+            "status": "empty" if not self.points else "in_progress",
+            "source_type": row.get("source_type") or "esp_now_link",
+            "created_at": row.get("created_at"),
+            "points": len(self.points),
+            "method": self.method,
+            "method_label": heatmap.MODEL_LABELS.get(self.method, self.method),
+            "method_params": self.method_params,
+            "methods": [
+                {
+                    "id": method,
+                    "label": heatmap.MODEL_LABELS.get(method, method),
+                }
+                for method in heatmap.SELECTABLE_METHODS
+            ],
+            "measured_range_dbm": (
+                [round(min(values), 1), round(max(values), 1)] if values else None
+            ),
+            "room": {
+                "width_m": round(self.room.width_m, 2),
+                "depth_m": round(self.room.depth_m, 2),
+                "area_m2": round(self.room.area_m2, 1),
+            },
+            "grid": self.grid_payload(),
+        }
+
+    def list_survey_summaries(self) -> list[dict[str, Any]]:
+        counts = self.store.count_points_by_survey(self.source)
+        rooms = self.store.list_surveys()
+        out: list[dict[str, Any]] = []
+        for row in rooms:
+            out.append(
+                {
+                    "id": row["id"],
+                    "label": row.get("label") or "",
+                    "created_at": row.get("created_at"),
+                    "updated_at": row.get("updated_at"),
+                    "source_type": row.get("source_type"),
+                    "model": row.get("model") or "",
+                    "points": counts.get(int(row["id"]), 0),
+                    "active": int(row["id"]) == self.active_survey_id,
+                }
+            )
+        return out
+
+    def new_survey(self, label: str | None = None) -> dict[str, Any]:
+        """Start a new survey; the current survey keeps all its points."""
+        if self.recorder is not None:
+            self.recorder = None
+            self.last_result = None
+        row = self._create_survey_row(label)
+        self._adopt_survey(row)
+        self.invalidate()
+        self.reload_points()
+        return self.survey_payload()
+
+    def reset_survey(self, label: str | None = None) -> dict[str, Any]:
+        """Clear the active survey's points, then start a fresh survey."""
+        previous_id = self.active_survey_id
+        self.recorder = None
+        self.last_result = None
+        self.last_warning = None
+        removed = 0
+        if previous_id is not None:
+            removed = self.store.clear_points(self.source, previous_id)
+            self.store.clear_measurements(previous_id)
+            try:
+                self.store.update_survey(
+                    previous_id,
+                    {"notes": f"Reset and closed at {_utc_iso()}; its points were removed."},
+                )
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("could not annotate the reset survey: %s", error)
+        row = self._create_survey_row(label or self._next_label())
+        self._adopt_survey(row)
+        self.invalidate()
+        self.reload_points()
+        payload = self.survey_payload()
+        payload["removed_points"] = int(removed)
+        return payload
+
+    def set_active_survey(self, survey_id: int) -> dict[str, Any]:
+        row = self.store.get_survey(int(survey_id))
+        if row is None:
+            raise ValueError("That survey does not exist.")
+        if self.recorder is not None:
+            raise ValueError("Finish or cancel the recording before you switch surveys.")
+        self._adopt_survey(row)
+        self.invalidate()
+        self.reload_points()
+        return self.survey_payload()
+
+    def delete_survey(self, survey_id: int) -> dict[str, Any]:
+        if int(survey_id) == self.active_survey_id:
+            raise ValueError("That is the active survey. Reset it or start a new survey instead.")
+        row = self.store.get_survey(int(survey_id))
+        if row is None:
+            raise ValueError("That survey does not exist.")
+        removed = self.store.delete_survey(int(survey_id))
+        with suppress(Exception):
+            self.store.set_setting(f"{GRID_KEY_PREFIX}:{int(survey_id)}", None)
+        return {"deleted": int(survey_id), **removed}
+
+    # -- measurement method ------------------------------------------------ #
+
+    def set_method(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        choice = heatmap.normalise_method(method)
+        options = heatmap.normalise_params(
+            params if params is not None else self.method_params, self.config
+        )
+        self.method = choice
+        self.method_params = options
+        if self.active_survey_id is not None:
+            self.store.update_survey(
+                self.active_survey_id, {"model": choice, "model_params": options}
+            )
+        self.invalidate()
+        return {
+            "id": self.active_survey_id,
+            "method": self.method,
+            "method_label": heatmap.MODEL_LABELS.get(self.method, self.method),
+            "method_params": self.method_params,
+            "methods": [
+                {"id": item, "label": heatmap.MODEL_LABELS.get(item, item)}
+                for item in heatmap.SELECTABLE_METHODS
+            ],
+        }
+
+    # -- dense grid -------------------------------------------------------- #
+
+    def _grid_key(self) -> str | None:
+        if self.active_survey_id is None:
+            return None
+        return f"{GRID_KEY_PREFIX}:{self.active_survey_id}"
+
+    def set_grid(
+        self,
+        *,
+        spacing_m: float | None = None,
+        cols: int | None = None,
+        rows: int | None = None,
+        samples_per_point: int = 1,
+    ) -> dict[str, Any]:
+        spec = grid_survey.build_spec(
+            self.room,
+            spacing_m=spacing_m,
+            cols=cols,
+            rows=rows,
+            samples_per_point=samples_per_point,
+        )
+        key = self._grid_key()
+        if key is None:
+            raise ValueError("No active survey to attach the grid to.")
+        self.store.set_setting(key, spec)
+        return self.grid_payload()
+
+    def clear_grid(self) -> dict[str, Any]:
+        key = self._grid_key()
+        if key is not None:
+            self.store.set_setting(key, None)
+        return self.grid_payload()
+
+    def grid_payload(self) -> dict[str, Any]:
+        key = self._grid_key()
+        spec = self.store.get_setting(key) if key else None
+        if not isinstance(spec, dict):
+            spec = None
+        return grid_survey.progress(spec, self.points)
+
     def reload_points(self, *, migrate: bool = False) -> None:
         if migrate:
             moved = self.store.migrate_cells_to_points(self.source)
             if moved:
                 LOG.info("migrated %d old cell measurements to points", moved)
-        rows = self.store.list_points(self.source)
+        rows = self.store.list_points(self.source, self.active_survey_id)
         self.points = [
             points_mod.point_payload(
                 row,
@@ -140,6 +403,14 @@ class SurveyV6:
             self.tx_x = round(min(max_x - 1e-3, max(min_x, self.tx_x)), 3)
             self.tx_y = round(min(max_y - 1e-3, max(min_y, self.tx_y)), 3)
             self._save_tx()
+        if (
+            self.rx_x is not None
+            and self.rx_y is not None
+            and not self.room.contains(self.rx_x, self.rx_y, ignore_obstacles=True)
+        ):
+            self.rx_x = None
+            self.rx_y = None
+            self.rx_placed = False
         self._save_room()
         self.invalidate()
         return self.room
@@ -161,6 +432,63 @@ class SurveyV6:
             "y": self.tx_y,
             "estimated_m": self.tx_estimated_m,
             "placed": self.tx_placed,
+        }
+
+    def set_rx(self, x: float, y: float) -> dict[str, Any]:
+        if not self.room.contains(x, y, ignore_obstacles=True):
+            raise ValueError("The receiver must be inside the room outline.")
+        self.rx_x = round(float(x), 3)
+        self.rx_y = round(float(y), 3)
+        self.rx_placed = True
+        self._save_rx()
+        return self.distance_payload()
+
+    def rx_position(self) -> tuple[float, float] | None:
+        """The receiver position: the live spot, the manual mark, or the last point."""
+        if self.recorder is not None:
+            return (float(self.recorder.x), float(self.recorder.y))
+        if self.rx_placed and self.rx_x is not None and self.rx_y is not None:
+            return (float(self.rx_x), float(self.rx_y))
+        if self.points:
+            last = self.points[-1]
+            return (float(last["x"]), float(last["y"]))
+        return None
+
+    def rx_payload(self) -> dict[str, Any]:
+        position = self.rx_position()
+        if position is None:
+            return {"x": None, "y": None, "available": False}
+        return {"x": round(position[0], 3), "y": round(position[1], 3), "available": True}
+
+    def distance_payload(self) -> dict[str, Any]:
+        """TX-RX distance from the mapped positions, never from RSSI."""
+        rx = self.rx_position()
+        base = {
+            "available": False,
+            "distance_m": None,
+            "distance_3d_m": None,
+            "tx": self.tx_payload(),
+            "rx": self.rx_payload(),
+            "reason": None,
+            "basis": "mapped positions",
+        }
+        if not self.tx_placed:
+            return {**base, "reason": "TX position not set."}
+        if rx is None:
+            return {**base, "reason": "Distance unavailable: RX position not set."}
+        distance = math.hypot(self.tx_x - rx[0], self.tx_y - rx[1])
+        height = None
+        if self.config.survey.rx_height_m is not None:
+            height = abs(float(self.config.tx.z) - float(self.config.survey.rx_height_m))
+        return {
+            **base,
+            "available": True,
+            "distance_m": round(distance, 3),
+            "distance_3d_m": round(math.hypot(distance, height), 3)
+            if height is not None
+            else None,
+            "tx": self.tx_payload(),
+            "rx": self.rx_payload(),
         }
 
     # -- thresholds & settings --------------------------------------------- #
@@ -249,6 +577,9 @@ class SurveyV6:
         received: int = 0,
         src_mac: str | None = None,
         point_id: int | None = None,
+        channel: int | None = None,
+        bssid: str | None = None,
+        source_type: str = "esp_now_link",
     ) -> dict[str, Any]:
         if self.recorder is not None:
             raise ValueError("A recording is already running — wait for it to finish or cancel it.")
@@ -278,7 +609,14 @@ class SurveyV6:
             rx_height_m=height,
             point_id=int(point_id) if point_id is not None else None,
             previous=previous,
+            channel=channel,
+            bssid=bssid,
+            source_type=source_type,
         )
+        self.rx_x = round(float(x), 3)
+        self.rx_y = round(float(y), 3)
+        self.rx_placed = True
+        self._save_rx()
         if height is not None:
             self.config = self.config.model_copy(
                 update={"survey": self.config.survey.model_copy(update={"rx_height_m": height})}
@@ -349,9 +687,13 @@ class SurveyV6:
             "duration_s": result["duration_s"],
             "note": "",
             "migrated": 0,
+            "survey_id": self.active_survey_id,
+            "source_type": recorder.source_type,
+            "flags": result.get("flags") or [],
         }
         saved = self.store.save_point(row, replace_id=recorder.point_id)
         result["id"] = int(saved["id"])
+        result["survey_id"] = self.active_survey_id
         self.last_result = result
         self.last_warning = "; ".join(result.get("warnings") or []) or None
         self.reload_points()
@@ -372,9 +714,13 @@ class SurveyV6:
         self.store.delete_point(self.source, point_id)
         self.reload_points()
 
-    def clear_points(self) -> None:
-        self.store.clear_points(self.source)
+    def clear_points(self) -> int:
+        removed = self.store.clear_points(self.source, self.active_survey_id)
+        if self.active_survey_id is not None:
+            self.store.clear_measurements(self.active_survey_id)
+        self.last_result = None
         self.reload_points()
+        return int(removed)
 
     def recording_progress(self, now: float) -> dict[str, Any]:
         if self.recorder is None:
@@ -385,8 +731,48 @@ class SurveyV6:
 
     def heatmap(self) -> heatmap.HeatResult:
         if self._heat is None:
-            self._heat = heatmap.compute(self.points, self.room, self.config)
+            self._heat = heatmap.compute(
+                self.points,
+                self.room,
+                self.config,
+                method=self.method,
+                method_params=self.method_params,
+            )
+            self._record_model(self._heat)
         return self._heat
+
+    def _record_model(self, result: heatmap.HeatResult) -> None:
+        """Keep model training and test results separate from the raw points."""
+        if self.active_survey_id is None or not result.ready:
+            return
+        key = (
+            self.active_survey_id,
+            result.method,
+            tuple(sorted((str(k), str(v)) for k, v in result.method_params.items())),
+            tuple(sorted((int(p["id"]), round(float(p["median_dbm"]), 2)) for p in self.points)),
+        )
+        if key == self._model_key:
+            return
+        self._model_key = key
+        try:
+            self.store.save_model(
+                {
+                    "survey_id": self.active_survey_id,
+                    "type": result.method,
+                    "params": result.method_params,
+                    "trained_at": time.time(),
+                    "n_spots": result.points_count,
+                    "dataset_hash": f"{len(self.points)}-{self.active_survey_id}",
+                    "metrics": {
+                        "evaluation": "leave-one-out",
+                        "typical_error_db": result.typical_error_db,
+                        "models": result.models,
+                        "uncertainty": result.meta().get("uncertainty_available", False),
+                    },
+                }
+            )
+        except Exception as error:  # noqa: BLE001 - metrics must never break the map
+            LOG.warning("model result not saved: %s", error)
 
     def analysis(self) -> dict[str, Any]:
         if self._analysis is None:
@@ -419,5 +805,7 @@ class SurveyV6:
             "analysis": self.analysis() if heat is not None else None,
             "settings": self.settings_payload(),
             "suggest": self.suggest() if len(self.points) >= 1 else None,
+            "survey": self.survey_payload(),
+            "distance": self.distance_payload(),
             "saved_at": time.time(),
         }

@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend import contracts, export_v6, shapes, sketch, wifi_networks
 from backend import devices as serial_devices
+from backend import heatmap as heatmap_mod
 from backend import plan as plan_mod
 from backend import sources as source_mod
 from backend.config import PROJECT_ROOT, AppConfig, get_config
@@ -30,16 +31,21 @@ from backend.devices import DeviceTable
 from backend.lines import LineParser
 from backend.schemas import (
     DeviceSelectRequest,
+    GridRequest,
     ImpairmentRequest,
+    MethodRequest,
     PointNoteRequest,
     PointRecordRequest,
     PresetRequest,
     RoomRequest,
+    RxRequest,
     SerialSettingsRequest,
     SettingsRequest,
     SimPositionRequest,
+    SurveyActivateRequest,
     SurveyCreateRequest,
     SurveyPatchRequest,
+    SurveyStartRequest,
     TxRequest,
     WifiAlertAckRequest,
     WifiMineRequest,
@@ -322,6 +328,23 @@ class Runtime:
             self.clients.discard(client)
 
 
+def sync_survey_room(survey: Any) -> None:
+    """Keep the active survey row in step with the room it was measured in."""
+    if survey.active_survey_id is None:
+        return
+    try:
+        survey.store.update_survey(
+            survey.active_survey_id,
+            {
+                "room_length_m": survey.room.width_m,
+                "room_breadth_m": survey.room.depth_m,
+                "room_json": survey.room.to_dict(),
+            },
+        )
+    except Exception:  # noqa: BLE001 - the room itself is already saved
+        LOG.warning("could not update the survey room", exc_info=True)
+
+
 def _segment_crosses_polygon(
     a: tuple[float, float], b: tuple[float, float], polygon: list[list[float]]
 ) -> bool:
@@ -500,7 +523,12 @@ def create_app(
             plan = survey.set_room(raw)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        return {"room": plan.to_dict(), "tx": survey.tx_payload()}
+        sync_survey_room(survey)
+        return {
+            "room": plan.to_dict(),
+            "tx": survey.tx_payload(),
+            "distance": survey.distance_payload(),
+        }
 
     @app.post("/api/room/preset")
     def post_room_preset(payload: PresetRequest) -> dict[str, Any]:
@@ -510,7 +538,12 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         survey.set_room({"outline": plan.outline, "source": plan.source, "quality": plan.quality})
-        return {"room": survey.room.to_dict(), "tx": survey.tx_payload()}
+        sync_survey_room(survey)
+        return {
+            "room": survey.room.to_dict(),
+            "tx": survey.tx_payload(),
+            "distance": survey.distance_payload(),
+        }
 
     @app.post("/api/room/sketch")
     async def upload_sketch(request: Request) -> dict[str, Any]:
@@ -568,10 +601,106 @@ def create_app(
 
     @app.put("/api/tx")
     def set_tx(payload: TxRequest) -> dict[str, Any]:
+        survey = survey_of(app)
         try:
-            return survey_of(app).set_tx(payload.x, payload.y, payload.estimated_m)
+            tx = survey.set_tx(payload.x, payload.y, payload.estimated_m)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        return {**tx, "distance": survey.distance_payload()}
+
+    @app.put("/api/rx")
+    def set_rx(payload: RxRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        try:
+            return survey.set_rx(payload.x, payload.y)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/api/distance")
+    def get_distance() -> dict[str, Any]:
+        return survey_of(app).distance_payload()
+
+    # -- measurement method ------------------------------------------------ #
+
+    @app.get("/api/method")
+    def get_method() -> dict[str, Any]:
+        survey = survey_of(app)
+        return {
+            "id": survey.active_survey_id,
+            "method": survey.method,
+            "method_label": heatmap_mod.MODEL_LABELS.get(survey.method, survey.method),
+            "method_params": survey.method_params,
+            "methods": [
+                {"id": item, "label": heatmap_mod.MODEL_LABELS.get(item, item)}
+                for item in heatmap_mod.SELECTABLE_METHODS
+            ],
+        }
+
+    @app.post("/api/method")
+    def set_method(payload: MethodRequest) -> dict[str, Any]:
+        try:
+            return survey_of(app).set_method(payload.method, payload.params() or None)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    # -- surveys ---------------------------------------------------------- #
+
+    @app.get("/api/survey")
+    def get_active_survey() -> dict[str, Any]:
+        survey = survey_of(app)
+        return {
+            "survey": survey.survey_payload(),
+            "surveys": survey.list_survey_summaries(),
+            "distance": survey.distance_payload(),
+            "grid": survey.grid_payload(),
+        }
+
+    @app.post("/api/survey/new")
+    def start_new_survey(payload: SurveyStartRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        return {
+            "survey": survey.new_survey(payload.label),
+            "surveys": survey.list_survey_summaries(),
+        }
+
+    @app.post("/api/survey/reset")
+    def reset_active_survey(payload: SurveyStartRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        return {
+            "survey": survey.reset_survey(payload.label),
+            "surveys": survey.list_survey_summaries(),
+        }
+
+    @app.post("/api/survey/active")
+    def activate_survey(payload: SurveyActivateRequest) -> dict[str, Any]:
+        survey = survey_of(app)
+        try:
+            active = survey.set_active_survey(payload.survey_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return {"survey": active, "surveys": survey.list_survey_summaries()}
+
+    # -- dense grid -------------------------------------------------------- #
+
+    @app.get("/api/grid")
+    def get_grid() -> dict[str, Any]:
+        return survey_of(app).grid_payload()
+
+    @app.post("/api/grid")
+    def post_grid(payload: GridRequest) -> dict[str, Any]:
+        try:
+            return survey_of(app).set_grid(
+                spacing_m=payload.spacing_m,
+                cols=payload.cols,
+                rows=payload.rows,
+                samples_per_point=payload.samples_per_point,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.delete("/api/grid")
+    def delete_grid() -> dict[str, Any]:
+        return survey_of(app).clear_grid()
 
     # -- points ------------------------------------------------------------ #
 
@@ -600,6 +729,8 @@ def create_app(
                 seconds=payload.seconds,
                 rx_height_m=payload.rx_height_m,
                 point_id=payload.point_id,
+                channel=runtime.state.esp_channel(),
+                bssid=payload.bssid,
             )
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -627,8 +758,8 @@ def create_app(
 
     @app.post("/api/points/clear")
     def clear_points() -> dict[str, Any]:
-        survey_of(app).clear_points()
-        return {"status": "cleared"}
+        removed = survey_of(app).clear_points()
+        return {"status": "cleared", "removed_points": removed}
 
     @app.get("/api/points/suggest")
     def suggest_next() -> dict[str, Any]:
@@ -640,15 +771,47 @@ def create_app(
     # -- heatmap, analysis, export ---------------------------------------- #
 
     @app.get("/api/heatmap")
-    def get_heatmap(res: float | None = None) -> dict[str, Any]:
+    def get_heatmap(
+        res: float | None = None,
+        method: str | None = None,
+        idw_power: float | None = None,
+        rbf_smoothing: float | None = None,
+        rbf_neighbours: int | None = None,
+        gp_length_scale: float | None = None,
+    ) -> dict[str, Any]:
         survey = survey_of(app)
-        heat = survey.heatmap()
+        preview_params = {
+            key: value
+            for key, value in (
+                ("idw_power", idw_power),
+                ("rbf_smoothing", rbf_smoothing),
+                ("rbf_neighbours", rbf_neighbours),
+                ("gp_length_scale", gp_length_scale),
+            )
+            if value is not None
+        }
+        if method is not None or preview_params:
+            try:
+                heat = heatmap_mod.compute(
+                    survey.points,
+                    survey.room,
+                    survey.config,
+                    method=method or survey.method,
+                    method_params=preview_params or survey.method_params,
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+        else:
+            heat = survey.heatmap()
         payload = heat.to_dict()
         if res is not None:
             payload["requested_res_m"] = max(0.05, min(1.0, float(res)))
         payload["point_list"] = survey.points
         payload["tx"] = survey.tx_payload()
+        payload["rx"] = survey.rx_payload()
         payload["room"] = survey.room.to_dict()
+        payload["survey"] = survey.survey_payload()
+        payload["distance"] = survey.distance_payload()
         return payload
 
     @app.get("/api/analysis")
@@ -709,14 +872,11 @@ def create_app(
 
     @app.get("/api/surveys")
     def list_surveys() -> dict[str, Any]:
-        runtime = runtime_of(app)
-        rows = runtime.store.list_surveys()
-        counts: dict[int, int] = {}
-        for row in rows:
-            points = runtime.store.list_points(runtime.source)
-            counts[row["id"]] = len([p for p in points if p.get("survey_id") == row["id"]])
-        out = [{**row, "points": counts.get(row["id"], 0)} for row in rows]
-        return {"surveys": out, "current": out[-1]["id"] if out else None}
+        survey = survey_of(app)
+        return {
+            "surveys": survey.list_survey_summaries(),
+            "current": survey.active_survey_id,
+        }
 
     @app.post("/api/surveys")
     def create_survey(payload: SurveyCreateRequest) -> dict[str, Any]:
@@ -782,6 +942,15 @@ def create_app(
             patch["anchor_known"] = 1 if patch["anchor_known"] else 0
         row = runtime.store.update_survey(survey_id, patch)
         return {"survey": row}
+
+    @app.delete("/api/surveys/{survey_id}")
+    def delete_survey(survey_id: int) -> dict[str, Any]:
+        survey = survey_of(app)
+        try:
+            removed = survey.delete_survey(survey_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return {**removed, "surveys": survey.list_survey_summaries()}
 
     @app.get("/api/models")
     def models_index(survey_id: int | None = None) -> dict[str, Any]:

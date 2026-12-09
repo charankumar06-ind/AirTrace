@@ -383,8 +383,8 @@ class Store:
         updates = {name: patch[name] for name in self.SURVEY_FIELDS if name in patch}
         if not updates:
             return self.get_survey(survey_id)
-        for key in ("cfg_history", "model_params"):
-            if key in updates and not isinstance(updates[key], str):
+        for key in ("cfg_history", "model_params", "room_json"):
+            if key in updates and updates[key] is not None and not isinstance(updates[key], str):
                 updates[key] = json.dumps(updates[key])
         assignments = ", ".join(f"{name} = ?" for name in updates)
         with self._lock:
@@ -626,12 +626,36 @@ class Store:
 
     # -- v6 survey points ------------------------------------------------- #
 
-    def list_points(self, source: str) -> list[dict[str, Any]]:
+    def list_points(self, source: str, survey_id: int | None = None) -> list[dict[str, Any]]:
+        """Points of one survey (or of every survey when ``survey_id`` is None)."""
         with self._lock:
-            rows = self._connection.execute(
-                "SELECT * FROM survey_points WHERE source = ? ORDER BY ts, id", (source,)
-            ).fetchall()
+            if survey_id is None:
+                rows = self._connection.execute(
+                    "SELECT * FROM survey_points WHERE source = ? ORDER BY ts, id", (source,)
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT * FROM survey_points WHERE source = ? AND survey_id = ?"
+                    " ORDER BY ts, id",
+                    (source, int(survey_id)),
+                ).fetchall()
         return [dict(row) for row in rows]
+
+    def count_points_by_survey(self, source: str | None = None) -> dict[int, int]:
+        """Number of points per survey id, in one query."""
+        sql = "SELECT survey_id, COUNT(*) AS n FROM survey_points"
+        args: tuple[Any, ...] = ()
+        if source is not None:
+            sql += " WHERE source = ?"
+            args = (source,)
+        sql += " GROUP BY survey_id"
+        with self._lock:
+            rows = self._connection.execute(sql, args).fetchall()
+        return {
+            int(row["survey_id"]): int(row["n"])
+            for row in rows
+            if row["survey_id"] is not None
+        }
 
     def save_point(self, row: dict[str, Any], *, replace_id: int | None = None) -> dict[str, Any]:
         columns = (
@@ -706,10 +730,43 @@ class Store:
             )
             self._connection.commit()
 
-    def clear_points(self, source: str) -> None:
+    def clear_points(self, source: str, survey_id: int | None = None) -> int:
+        """Delete points of one survey only; other surveys keep their data."""
         with self._lock:
-            self._connection.execute("DELETE FROM survey_points WHERE source = ?", (source,))
+            if survey_id is None:
+                cur = self._connection.execute(
+                    "DELETE FROM survey_points WHERE source = ?", (source,)
+                )
+            else:
+                cur = self._connection.execute(
+                    "DELETE FROM survey_points WHERE source = ? AND survey_id = ?",
+                    (source, int(survey_id)),
+                )
             self._connection.commit()
+        return int(cur.rowcount or 0)
+
+    def delete_survey(self, survey_id: int) -> dict[str, int]:
+        """Delete one survey and its rows. Other surveys stay untouched."""
+        with self._lock:
+            points = self._connection.execute(
+                "DELETE FROM survey_points WHERE survey_id = ?", (int(survey_id),)
+            ).rowcount
+            measurements = self._connection.execute(
+                "DELETE FROM measurements WHERE survey_id = ?", (int(survey_id),)
+            ).rowcount
+            models = self._connection.execute(
+                "DELETE FROM models WHERE survey_id = ?", (int(survey_id),)
+            ).rowcount
+            survey = self._connection.execute(
+                "DELETE FROM surveys WHERE id = ?", (int(survey_id),)
+            ).rowcount
+            self._connection.commit()
+        return {
+            "surveys": int(survey or 0),
+            "points": int(points or 0),
+            "measurements": int(measurements or 0),
+            "models": int(models or 0),
+        }
 
     def migrate_cells_to_points(self, source: str) -> int:
         """One-off v5 -> v6 migration: each saved cell becomes a point at its centre."""

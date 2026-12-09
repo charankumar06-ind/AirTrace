@@ -21,6 +21,12 @@ const state = {
   room: null,
   tx: null,
   points: [],
+  survey: null,
+  surveys: [],
+  distance: null,
+  grid: null,
+  method: "auto",
+  methodParams: {},
   heat: null,
   analysis: null,
   settings: null,
@@ -152,6 +158,14 @@ const rawMap = createMap($("map-canvas"), {
     map.setData({ pin: state.pin });
     updateRecordButton();
     api("/api/simulate/position", { method: "POST", body: JSON.stringify({ x, y }) }).catch(() => {});
+    // The clicked spot is where the receiver stands, so the TX-RX distance follows it.
+    api("/api/rx", { method: "PUT", body: JSON.stringify({ x, y }) })
+      .then((distance) => {
+        state.distance = distance;
+        map.setData({ rx: distance.rx });
+        renderStats();
+      })
+      .catch(() => {});
   },
   onTx({ x, y }) {
     $("tx-x").value = x.toFixed(2);
@@ -334,6 +348,13 @@ function handleSnapshot(snap) {
   updateRecording(snap);
   updateDerived(snap);
 
+  if (snap.distance) state.distance = snap.distance;
+  if (snap.survey) {
+    state.survey = snap.survey;
+    if (snap.survey.grid) state.grid = snap.survey.grid;
+  }
+  renderStats();
+
   updateRecordButton();
 
   const roomKey = `${roomKeyOf(snap.room)}|${snap.tx?.x},${snap.tx?.y},${snap.tx?.placed}`;
@@ -401,15 +422,15 @@ function updateChrome(snap) {
   // TX-RX distance and packet accuracy
   const txRxEl = $("tx-rx-distance");
   const pktAccEl = $("packet-accuracy");
-  if (txRxEl && state.tx?.placed) {
-    const tx = state.tx;
-    // Use a fixed RX position (center of room or last survey point) or use 0,0
-    const rxX = state.pin?.x ?? 0;
-    const rxY = state.pin?.y ?? 0;
-    const dist = Math.hypot(tx.x - rxX, tx.y - rxY);
-    txRxEl.textContent = `${dist.toFixed(2)} m`;
-  } else if (txRxEl) {
-    txRxEl.textContent = "—";
+  const distance = snap.distance || state.distance;
+  if (txRxEl) {
+    if (distance?.available) {
+      txRxEl.textContent = `${Number(distance.distance_m).toFixed(2)} m`;
+      txRxEl.title = `Mapped positions: TX (${distance.tx.x.toFixed(2)}, ${distance.tx.y.toFixed(2)}) m, RX (${distance.rx.x.toFixed(2)}, ${distance.rx.y.toFixed(2)}) m`;
+    } else {
+      txRxEl.textContent = "unavailable";
+      txRxEl.title = distance?.reason || "Distance unavailable: place the TX and mark the RX.";
+    }
   }
   if (pktAccEl) {
     const loss = snap?.devices?.sources?.[0]?.loss_pct ?? null;
@@ -636,8 +657,18 @@ async function refreshHeat() {
     state.heat = heat;
     if (heat.room) state.room = heat.room;
     if (heat.tx) state.tx = heat.tx;
+    if (heat.rx) map.setData({ rx: heat.rx });
+    if (heat.distance) state.distance = heat.distance;
+    if (heat.survey) {
+      state.survey = heat.survey;
+      state.grid = heat.survey.grid;
+      state.method = heat.survey.method || state.method;
+      state.methodParams = heat.survey.method_params || state.methodParams;
+    }
     if (Array.isArray(heat.point_list)) state.points = heat.point_list;
     state.pointsKey = pointsKeyOf(state.points);
+    renderStats();
+    renderGrid();
     const payload = await api("/api/analysis");
     if (token !== state.heatToken) return;
     state.analysis = payload.analysis;
@@ -657,11 +688,229 @@ async function refreshHeat() {
     renderPoints();
     renderResults();
     renderRoomSummary();
+    renderSurveyList();
     renderStepper();
   } catch (error) {
     console.warn("heatmap", error.message);
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* survey status, method and dense grid                                */
+/* ------------------------------------------------------------------ */
+
+function renderStats() {
+  if (!$("map-stats")) return;
+  const survey = state.survey || {};
+  const distance = state.distance || {};
+  const grid = survey.grid || state.grid || null;
+  const heat = state.heat || {};
+  const room = state.room || {};
+  $("map-stats").hidden = !state.room;
+  $("stat-survey-name").textContent = survey.label || "No survey";
+  $("stat-survey-status").textContent = survey.status === "in_progress"
+    ? "in progress"
+    : survey.status || "—";
+  $("stat-room").textContent = room.width_m
+    ? `${Number(room.width_m).toFixed(1)} × ${Number(room.depth_m).toFixed(1)} m`
+    : "—";
+  $("stat-points").textContent = String(survey.points ?? state.points.length);
+  $("stat-grid").textContent = grid?.exists
+    ? `${grid.completed}/${grid.total} done`
+    : "not set";
+  $("stat-method").textContent = survey.method_label || heat.method_label || "—";
+  const measured = heat.measured_range_dbm || survey.measured_range_dbm;
+  $("stat-measured").textContent = measured
+    ? `${measured[0]} … ${measured[1]} dBm`
+    : "—";
+  $("stat-estimated").textContent = heat.estimated_range_dbm
+    ? `${heat.estimated_range_dbm[0]} … ${heat.estimated_range_dbm[1]} dBm`
+    : "not estimated";
+  $("stat-tx").textContent = distance.tx?.placed
+    ? `${Number(distance.tx.x).toFixed(2)}, ${Number(distance.tx.y).toFixed(2)} m`
+    : "not set";
+  $("stat-rx").textContent = distance.rx?.available
+    ? `${Number(distance.rx.x).toFixed(2)}, ${Number(distance.rx.y).toFixed(2)} m`
+    : "not set";
+  $("stat-distance").textContent = distance.available
+    ? `${Number(distance.distance_m).toFixed(2)} m`
+    : "Distance unavailable";
+  $("stat-source").textContent =
+    `${survey.source_type || "—"}${heat.method === "direct" ? " · measured only" : " · interpolated"}`;
+}
+
+function renderGrid() {
+  const grid = state.survey?.grid || state.grid || null;
+  const label = $("grid-progress-label");
+  const status = $("grid-status");
+  if (!label || !status) return;
+  if (!grid?.exists) {
+    label.textContent = "not set";
+    status.textContent = "Optional: build a grid to visit every position in the room once.";
+    return;
+  }
+  label.textContent = `${grid.completed}/${grid.total} done`;
+  if (grid.pending === 0) {
+    status.textContent = "All grid positions measured.";
+  } else if (grid.completed > 0) {
+    status.textContent = `${grid.pending} positions left — resume the survey where you stopped (${grid.spacing_m} m spacing).`;
+  } else {
+    status.textContent = `${grid.total} positions at ${grid.spacing_m} m spacing. Press “Next pending spot”.`;
+  }
+}
+
+function renderSurveyList() {
+  const survey = state.survey || {};
+  const line = $("survey-line");
+  if (line) {
+    line.textContent = survey.id
+      ? `${survey.label || `Survey ${survey.id}`} · ${survey.points} points · ${survey.method_label || survey.method}`
+      : "No survey yet.";
+  }
+  const list = $("survey-list");
+  if (!list) return;
+  list.innerHTML = (state.surveys || [])
+    .map(
+      (row) => `
+      <li class="${row.active ? "is-active" : ""}" data-id="${row.id}">
+        <span>${escapeHtml(row.label || `Survey ${row.id}`)} <span class="survey-meta">· ${row.points} pt</span></span>
+        ${
+          row.active
+            ? '<span class="survey-meta">active</span>'
+            : `<span class="survey-meta"><button class="link-btn" data-survey="${row.id}" data-action="open">Open</button> · <button class="link-btn" data-survey="${row.id}" data-action="delete">Delete</button></span>`
+        }
+      </li>`
+    )
+    .join("");
+}
+
+async function refreshSurvey() {
+  try {
+    const payload = await api("/api/survey");
+    state.survey = payload.survey;
+    state.surveys = payload.surveys || [];
+    state.grid = payload.grid;
+    state.distance = payload.distance || state.distance;
+    state.method = payload.survey.method || "auto";
+    state.methodParams = payload.survey.method_params || {};
+    if (payload.distance?.rx) map.setData({ rx: payload.distance.rx });
+    applyMethodUi();
+    renderSurveyList();
+    renderGrid();
+    renderStats();
+  } catch (error) {
+    console.warn("survey", error.message);
+  }
+}
+
+const METHOD_NOTES = {
+  auto: "Automatic: AirTrace picks the method with the lowest leave-one-out error.",
+  direct: "Direct: only measured cells are coloured. Nothing is invented between points.",
+  idw: "IDW: estimates fall off with distance from the measured points.",
+  rbf: "RBF: a smooth thin-plate spline through the measured points. Raise the smoothing if it over-fits.",
+  gaussian_process: "Gaussian process: predicted values are estimates. Uncertainty is reported separately.",
+};
+
+function applyMethodUi() {
+  const select = $("method-select");
+  if (!select) return;
+  select.value = state.method || "auto";
+  const params = state.methodParams || {};
+  if (document.activeElement !== $("idw-power")) {
+    $("idw-power").value = params.idw_power ?? 2;
+  }
+  if (document.activeElement !== $("rbf-smoothing")) {
+    $("rbf-smoothing").value = params.rbf_smoothing ?? 1;
+  }
+  if (document.activeElement !== $("rbf-neighbours")) {
+    $("rbf-neighbours").value = params.rbf_neighbours ?? "";
+  }
+  $("method-param-idw").hidden = select.value !== "idw";
+  $("method-param-rbf").hidden = select.value !== "rbf";
+  $("method-note").textContent = METHOD_NOTES[select.value] || METHOD_NOTES.auto;
+}
+
+async function saveMethod() {
+  const select = $("method-select");
+  if (!select) return;
+  const body = { method: select.value };
+  if (select.value === "idw") body.idw_power = Number($("idw-power").value);
+  if (select.value === "rbf") {
+    body.rbf_smoothing = Number($("rbf-smoothing").value);
+    const neighbours = $("rbf-neighbours").value;
+    if (neighbours !== "") body.rbf_neighbours = Number(neighbours);
+  }
+  try {
+    const saved = await api("/api/method", { method: "POST", body: JSON.stringify(body) });
+    state.method = saved.method;
+    state.methodParams = saved.method_params || {};
+    applyMethodUi();
+    await refreshHeat();
+    toast(`Method: ${saved.method_label}`, "ok");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+function resetPointsUi() {
+  state.rerecordId = null;
+  state.pin = null;
+  map.setData({ pin: null });
+  $("pin-position").textContent = "Click the map";
+}
+
+$("method-select")?.addEventListener("change", saveMethod);
+["idw-power", "rbf-smoothing", "rbf-neighbours"].forEach((id) => {
+  $(id)?.addEventListener("change", saveMethod);
+});
+
+$("grid-build")?.addEventListener("click", async () => {
+  try {
+    const grid = await api("/api/grid", {
+      method: "POST",
+      body: JSON.stringify({
+        spacing_m: Number($("grid-spacing").value),
+        samples_per_point: Number($("grid-repeats").value),
+      }),
+    });
+    state.grid = grid;
+    if (state.survey) state.survey.grid = grid;
+    renderGrid();
+    renderStats();
+    toast(`${grid.total} grid positions built.`, "ok");
+  } catch (error) {
+    setStatus($("grid-status"), error.message, "error");
+  }
+});
+
+$("grid-next")?.addEventListener("click", () => {
+  const grid = state.survey?.grid || state.grid;
+  if (!grid?.exists) {
+    toast("Build a grid first.", "error");
+    return;
+  }
+  if (!grid.next) {
+    toast("Every grid position is measured.", "ok");
+    return;
+  }
+  state.pin = { x: grid.next.x, y: grid.next.y };
+  $("pin-position").textContent = `${grid.next.x.toFixed(2)} m, ${grid.next.y.toFixed(2)} m`;
+  map.setData({ pin: state.pin });
+  map.centerOn(grid.next.x, grid.next.y);
+  updateRecordButton();
+  toast(`Next grid spot: ${grid.next.x.toFixed(2)} m, ${grid.next.y.toFixed(2)} m.`);
+});
+
+$("grid-clear")?.addEventListener("click", async () => {
+  try {
+    state.grid = await api("/api/grid", { method: "DELETE" });
+    if (state.survey) state.survey.grid = state.grid;
+    renderGrid();
+    renderStats();
+  } catch (error) {
+    setStatus($("grid-status"), error.message, "error");
+  }
+});
 
 /* ------------------------------------------------------------------ */
 /* points                                                              */
@@ -681,6 +930,9 @@ function renderPoints() {
           <span class="point-pos">${point.x.toFixed(1)}, ${point.y.toFixed(1)} m</span>
           <span class="point-dbm">${dbm(point.median_dbm, 0)} dBm</span>
           <span class="quality quality-${point.quality}">${point.quality}</span>
+        </div>
+        <div class="point-meta muted small">
+          ${point.samples} samples · ${fmt(point.loss_pct, 1)}% loss · ${escapeHtml(point.source_type || "esp_now_link")}${point.channel ? ` · ch ${point.channel}` : ""}
         </div>
         <div class="point-actions">
           <button type="button" data-action="rerecord" title="Re-record this spot">Re-record</button>
@@ -825,6 +1077,12 @@ $("record-btn").addEventListener("click", async () => {
   }
   const countdown = Math.max(0, Math.min(30, Number(state.settings?.countdown_seconds ?? 5)));
   const height = Number($("rx-height").value);
+  const targetSsid = $("target-wifi-select")?.value || "";
+  const targetNetwork = targetSsid
+    ? cachedWifiNetworks
+        .filter((network) => (network.ssid || "") === targetSsid)
+        .sort((a, b) => (b.signal_dbm ?? -999) - (a.signal_dbm ?? -999))[0]
+    : null;
   const startRecording = async () => {
     try {
       await api("/api/points/record", {
@@ -835,6 +1093,7 @@ $("record-btn").addEventListener("click", async () => {
           seconds: Number(state.settings?.record_seconds ?? 30),
           rx_height_m: Number.isFinite(height) && height >= 0 ? height : null,
           point_id: state.rerecordId || null,
+          bssid: targetNetwork?.bssid || null,
         }),
       });
       $("record-btn").disabled = true;
@@ -1150,6 +1409,115 @@ $("preset-kind").addEventListener("change", () => {
   }
 });
 
+$("clear-points").addEventListener("click", async () => {
+  const count = state.points.length;
+  if (!count) {
+    setStatus($("clear-points-status"), "No measured points to clear.");
+    return;
+  }
+  const noun = count === 1 ? "point" : "points";
+  if (!window.confirm(`Delete all ${count} measured ${noun} and start a new survey? The room outline and transmitter stay. This cannot be undone.`)) {
+    return;
+  }
+  setStatus($("clear-points-status"), "Clearing…");
+  try {
+    await api("/api/points/clear", { method: "POST", body: "{}" });
+    resetPointsUi();
+    await refreshAfterPointsChange();
+    await refreshSurvey();
+    setStatus($("clear-points-status"), `Cleared ${count} measured ${noun} from this survey.`, "ok");
+    toast("Current survey cleared. Historical surveys are untouched.", "ok");
+  } catch (error) {
+    setStatus($("clear-points-status"), error.message, "error");
+  }
+});
+
+$("reset-survey")?.addEventListener("click", async () => {
+  const count = state.points.length;
+  if (
+    !window.confirm(
+      `Reset the active survey? This deletes its ${count} measured point(s) and starts a new survey. Other surveys, the room and the transmitter stay. This cannot be undone.`
+    )
+  ) {
+    return;
+  }
+  setStatus($("clear-points-status"), "Resetting…");
+  try {
+    const payload = await api("/api/survey/reset", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    state.survey = payload.survey;
+    state.surveys = payload.surveys || [];
+    resetPointsUi();
+    await refreshAfterPointsChange();
+    await refreshSurvey();
+    setStatus($("clear-points-status"), `New survey started. ${payload.survey.removed_points} point(s) removed.`, "ok");
+    toast("Reset done. The active survey is empty and ready to measure.", "ok");
+  } catch (error) {
+    setStatus($("clear-points-status"), error.message, "error");
+  }
+});
+
+$("new-survey")?.addEventListener("click", async () => {
+  if (
+    !window.confirm(
+      "Start a new survey? The current survey keeps all its points and stays in the database."
+    )
+  ) {
+    return;
+  }
+  try {
+    const payload = await api("/api/survey/new", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    state.survey = payload.survey;
+    state.surveys = payload.surveys || [];
+    resetPointsUi();
+    await refreshAfterPointsChange();
+    await refreshSurvey();
+    toast(`Started ${payload.survey.label}.`, "ok");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
+$("survey-list")?.addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-survey]");
+  if (!button) return;
+  const surveyId = Number(button.dataset.survey);
+  const row = (state.surveys || []).find((item) => item.id === surveyId);
+  if (button.dataset.action === "delete") {
+    if (!window.confirm(`Delete ${row?.label || `survey ${surveyId}`} and its ${row?.points ?? 0} points? This cannot be undone.`)) {
+      return;
+    }
+    try {
+      const result = await api(`/api/surveys/${surveyId}`, { method: "DELETE" });
+      state.surveys = result.surveys || [];
+      renderSurveyList();
+      toast(`Survey ${surveyId} deleted.`, "ok");
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    return;
+  }
+  try {
+    const payload = await api("/api/survey/active", {
+      method: "POST",
+      body: JSON.stringify({ survey_id: surveyId }),
+    });
+    state.survey = payload.survey;
+    state.surveys = payload.surveys || [];
+    resetPointsUi();
+    await refreshAfterPointsChange();
+    await refreshSurvey();
+    toast(`Opened ${payload.survey.label}.`, "ok");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
 function renderRoomSummary() {
   if (!state.room) return;
   $("room-summary-line").textContent = state.room.custom
@@ -1362,8 +1730,17 @@ function renderResults() {
     )
     .join("");
   $("model-note").textContent = analysis.typical_error_db
-    ? `Chosen model: ${analysis.method_label} · leave-one-out RMSE ±${analysis.typical_error_db.toFixed(1)} dB. Hover the map to see estimates with this typical error.`
+    ? `Selected method: ${analysis.method_label} · leave-one-out RMSE ±${analysis.typical_error_db.toFixed(1)} dB. Hover the map to see whether a value is measured or estimated.`
     : "Not enough points for a model comparison yet.";
+  const uncertainty = $("model-uncertainty");
+  if (uncertainty) {
+    uncertainty.textContent =
+      analysis.method === "gaussian_process"
+        ? "The Gaussian process also reports a predictive uncertainty grid. Predicted values are never labelled as measurements."
+        : analysis.method === "direct"
+          ? "Direct mode: only measured values are shown, so there is nothing to cross-validate."
+          : "All methods use the same measured points, so their scores are directly comparable.";
+  }
 }
 
 $("results-go-survey").addEventListener("click", () => showStep(4));
@@ -1599,6 +1976,16 @@ $("target-wifi-refresh")?.addEventListener("click", () => refreshTargetWifiList(
 /* boot                                                                */
 /* ------------------------------------------------------------------ */
 
+const SPLASH_MIN_MS = 900;
+const bootStartedAt = performance.now();
+
+function hideSplash() {
+  const splash = $("splash");
+  if (!splash) return;
+  const wait = Math.max(0, SPLASH_MIN_MS - (performance.now() - bootStartedAt));
+  window.setTimeout(() => splash.classList.add("is-hidden"), wait);
+}
+
 async function boot() {
   initWifi({ api, toast });
   try {
@@ -1636,9 +2023,12 @@ async function boot() {
     renderStepper();
 
     connect();
+    await refreshSurvey();
     await refreshHeat();
+    hideSplash();
   } catch (error) {
     toast(`Could not start: ${error.message}`, "error");
+    hideSplash();
   }
 }
 

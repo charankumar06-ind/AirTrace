@@ -378,6 +378,9 @@ class RuntimeState:
         seconds: float | None = None,
         rx_height_m: float | None = None,
         point_id: int | None = None,
+        channel: int | None = None,
+        bssid: str | None = None,
+        source_type: str = "esp_now_link",
     ) -> dict[str, object]:
         reason = self.can_record(now)
         if reason is not None:
@@ -395,6 +398,9 @@ class RuntimeState:
             received=snap.received,
             src_mac=selected.mac,
             point_id=point_id,
+            channel=channel,
+            bssid=bssid,
+            source_type=source_type,
         )
 
     # -- link -------------------------------------------------------------- #

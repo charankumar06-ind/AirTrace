@@ -6,6 +6,7 @@ point with the median RSSI of the raw packets received while standing there.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import dataclass, field
@@ -40,6 +41,9 @@ class PointRecorder:
     rx_height_m: float | None = None
     point_id: int | None = None
     previous: dict[str, Any] | None = None
+    channel: int | None = None
+    bssid: str | None = None
+    source_type: str = "esp_now_link"
     wall_started: float = field(default_factory=time.time)
     rssi: list[float] = field(default_factory=list)
 
@@ -112,6 +116,15 @@ def summarize(
         "rx_height_m": recorder.rx_height_m,
         "tx_mac": recorder.src_mac,
         "point_id": recorder.point_id,
+        "flags": {
+            "source_type": recorder.source_type,
+            "channel": recorder.channel,
+            "bssid": recorder.bssid,
+            "packet_count": samples,
+            "loss_pct": round(loss_pct, 2),
+            "tx_status": "ok" if loss_pct <= max_loss_pct else "lossy",
+            "rx_status": "ok" if samples >= min_samples else "too_few_samples",
+        },
     }
     if reasons:
         return {
@@ -181,6 +194,15 @@ def point_payload(
     row: dict[str, Any], *, strong_dbm: float, weak_below_dbm: float
 ) -> dict[str, Any]:
     median = float(row["median_dbm"])
+    flags_raw = row.get("flags") or []
+    if isinstance(flags_raw, str):
+        try:
+            flags = json.loads(flags_raw)
+        except json.JSONDecodeError:
+            flags = []
+    else:
+        flags = flags_raw
+    flags = flags if isinstance(flags, dict) else {}
     return {
         "id": int(row["id"]),
         "x": round(float(row["x"]), 3),
@@ -197,6 +219,12 @@ def point_payload(
         "note": row.get("note") or "",
         "quality": quality_band(median, strong_dbm, weak_below_dbm),
         "migrated": bool(row.get("migrated")),
+        "survey_id": row.get("survey_id"),
+        "source_type": row.get("source_type") or flags.get("source_type"),
+        "channel": flags.get("channel"),
+        "bssid": flags.get("bssid"),
+        "packet_count": flags.get("packet_count", int(row["samples"])),
+        "flags": flags,
     }
 
 

@@ -9,9 +9,44 @@
 </head>
 <body>
 
+<div class="splash" id="splash" role="status" aria-live="polite" aria-label="Loading AirTrace">
+  <div class="splash-inner">
+    <div class="splash-logo">
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <defs>
+          <linearGradient id="at-splash-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#2dd4bf"/>
+            <stop offset="1" stop-color="#0ea5e9"/>
+          </linearGradient>
+        </defs>
+        <rect x="2.5" y="2.5" width="43" height="43" rx="13" fill="rgba(45,212,191,0.07)" stroke="url(#at-splash-grad)" stroke-width="2.2"/>
+        <circle cx="24" cy="33" r="2.9" fill="url(#at-splash-grad)"/>
+        <path d="M17.4 27.2a9.4 9.4 0 0 1 13.2 0" fill="none" stroke="url(#at-splash-grad)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M12.2 21.6a16.6 16.6 0 0 1 23.6 0" fill="none" stroke="url(#at-splash-grad)" stroke-width="2.6" stroke-linecap="round" opacity="0.75"/>
+        <path d="M7 16a23.8 23.8 0 0 1 34 0" fill="none" stroke="url(#at-splash-grad)" stroke-width="2.6" stroke-linecap="round" opacity="0.45"/>
+      </svg>
+    </div>
+    <div class="splash-word">AirTrace</div>
+    <p class="splash-sub">Mapping the air in your room</p>
+    <div class="splash-bar"><span></span></div>
+  </div>
+</div>
+
 <header class="topbar">
   <div class="brand">
-    <span class="brand-mark" aria-hidden="true"></span>
+    <svg class="brand-logo" viewBox="0 0 48 48" aria-hidden="true">
+      <defs>
+        <linearGradient id="at-brand-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#2dd4bf"/>
+          <stop offset="1" stop-color="#0ea5e9"/>
+        </linearGradient>
+      </defs>
+      <rect x="2.5" y="2.5" width="43" height="43" rx="13" fill="rgba(45,212,191,0.07)" stroke="url(#at-brand-grad)" stroke-width="2.6"/>
+      <circle cx="24" cy="33" r="2.9" fill="url(#at-brand-grad)"/>
+      <path d="M17.4 27.2a9.4 9.4 0 0 1 13.2 0" fill="none" stroke="url(#at-brand-grad)" stroke-width="2.8" stroke-linecap="round"/>
+      <path d="M12.2 21.6a16.6 16.6 0 0 1 23.6 0" fill="none" stroke="url(#at-brand-grad)" stroke-width="2.8" stroke-linecap="round" opacity="0.72"/>
+      <path d="M7 16a23.8 23.8 0 0 1 34 0" fill="none" stroke="url(#at-brand-grad)" stroke-width="2.8" stroke-linecap="round" opacity="0.42"/>
+    </svg>
     <span>AirTrace</span>
   </div>
 
@@ -59,7 +94,7 @@
     <div class="map-view-toggle">
       <div class="map-view-pills">
         <button class="choice is-active" id="view-2d">2D Heatmap</button>
-        <button class="choice" id="view-3d">3D Terrain</button>
+        <button class="choice" id="view-3d">3D Room</button>
       </div>
       <div class="map-toolbar-right">
         <div class="map-tools">
@@ -76,6 +111,25 @@
       <canvas id="map-3d-canvas" hidden aria-label="3D signal view"></canvas>
 
       <div class="map-hint" id="map-hint" hidden></div>
+
+      <div class="map-stats" id="map-stats">
+        <div class="map-stats-head">
+          <span id="stat-survey-name">Survey</span>
+          <span class="map-stats-state" id="stat-survey-status">—</span>
+        </div>
+        <dl class="map-stats-grid">
+          <div><dt>Room</dt><dd id="stat-room">—</dd></div>
+          <div><dt>Points</dt><dd id="stat-points">0</dd></div>
+          <div><dt>Grid</dt><dd id="stat-grid">—</dd></div>
+          <div><dt>Method</dt><dd id="stat-method">—</dd></div>
+          <div><dt>Measured</dt><dd id="stat-measured">—</dd></div>
+          <div><dt>Estimated</dt><dd id="stat-estimated">—</dd></div>
+          <div><dt>TX</dt><dd id="stat-tx">—</dd></div>
+          <div><dt>RX</dt><dd id="stat-rx">—</dd></div>
+          <div><dt>TX–RX</dt><dd id="stat-distance">Distance unavailable</dd></div>
+          <div><dt>Source</dt><dd id="stat-source">—</dd></div>
+        </dl>
+      </div>
 
       <div class="map-empty" id="map-empty">
         <h3>Draw the room to begin</h3>
@@ -245,7 +299,18 @@
           <div class="card-title">Current room</div>
           <p id="room-summary-line" class="muted">—</p>
           <p id="room-summary-quality" class="small muted"></p>
-      </div>
+        </div>
+
+        <div class="card fresh-card">
+          <div class="card-title">Surveys</div>
+          <p class="muted small" id="survey-line">—</p>
+          <button class="btn btn-primary btn-block" id="reset-survey">Reset survey / start new measurement</button>
+          <button class="btn btn-ghost btn-block" id="clear-points">Clear current measurements</button>
+          <button class="btn btn-ghost btn-block" id="new-survey">Start new survey (keep this one)</button>
+          <p class="status-line" id="clear-points-status"></p>
+          <ul class="survey-list" id="survey-list"></ul>
+          <p class="hint">A reset clears the active survey only. Finished surveys stay in the database.</p>
+        </div>
       </section>
 
       <!-- Step 3 -->
@@ -278,6 +343,41 @@
       <!-- Step 4 -->
       <section class="step" data-step="4" hidden>
         <p class="instruction">Stand where you will measure, click that spot on the map, then Record.</p>
+
+        <div class="card method-card">
+          <div class="card-title">Measurement method</div>
+          <select class="input" id="method-select" aria-label="Measurement method">
+            <option value="auto">Automatic — best leave-one-out</option>
+            <option value="direct">Direct — measured values only</option>
+            <option value="idw">IDW interpolation</option>
+            <option value="rbf">RBF interpolation (smooth surface)</option>
+            <option value="gaussian_process">Gaussian process + uncertainty</option>
+          </select>
+          <div class="grid-2 method-params" id="method-param-idw" hidden>
+            <label class="field"><span class="field-label">IDW power</span><input class="input" id="idw-power" type="number" min="0.5" max="6" step="0.1" value="2"></label>
+          </div>
+          <div class="method-params" id="method-param-rbf" hidden>
+            <div class="grid-2">
+              <label class="field"><span class="field-label">RBF smoothing</span><input class="input" id="rbf-smoothing" type="number" min="0" max="1000" step="0.1" value="1"></label>
+              <label class="field"><span class="field-label">Neighbours (optional)</span><input class="input" id="rbf-neighbours" type="number" min="3" max="64" step="1" placeholder="all points"></label>
+            </div>
+          </div>
+          <p class="muted small" id="method-note">Every method uses the same measured points. Direct mode never fills the gaps.</p>
+        </div>
+
+        <div class="card grid-card">
+          <div class="card-title">Dense grid survey <span class="muted small" id="grid-progress-label"></span></div>
+          <div class="grid-2">
+            <label class="field"><span class="field-label">Spacing (m)</span><input class="input" id="grid-spacing" type="number" min="0.25" max="20" step="0.25" value="1"></label>
+            <label class="field"><span class="field-label">Repeats per point</span><input class="input" id="grid-repeats" type="number" min="1" max="20" step="1" value="1"></label>
+          </div>
+          <div class="button-row">
+            <button class="btn btn-ghost" id="grid-build">Build grid</button>
+            <button class="btn btn-ghost" id="grid-next">Next pending spot</button>
+            <button class="btn btn-ghost" id="grid-clear">Clear grid</button>
+          </div>
+          <p class="status-line" id="grid-status"></p>
+        </div>
 
         <div class="pin-row">
           <span class="pin-label">Selected spot</span>
@@ -370,6 +470,7 @@
               <tbody id="model-rows"></tbody>
             </table>
             <p class="muted small" id="model-note"></p>
+            <p class="muted small" id="model-uncertainty"></p>
           </div>
 
           <label class="check"><input type="checkbox" id="contours-toggle"> Show contour lines at the thresholds</label>

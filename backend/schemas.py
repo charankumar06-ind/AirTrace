@@ -52,10 +52,55 @@ class PointRecordRequest(_Strict):
     seconds: float | None = Field(default=None, ge=5, le=600)
     rx_height_m: float | None = Field(default=None, ge=0, le=10)
     point_id: int | None = None
+    bssid: str | None = Field(default=None, max_length=32)
 
 
 class PointNoteRequest(_Strict):
     note: str = Field(default="", max_length=500)
+
+
+class MethodRequest(_Strict):
+    """Measurement method and its parameters for the active survey."""
+
+    method: str = Field(default="auto", min_length=1, max_length=40)
+    idw_power: float | None = Field(default=None, ge=0.5, le=6)
+    rbf_smoothing: float | None = Field(default=None, ge=0, le=10_000)
+    rbf_neighbours: int | None = Field(default=None, ge=3, le=64)
+    gp_length_scale: float | None = Field(default=None, ge=0.1, le=50)
+
+    def params(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in (
+                ("idw_power", self.idw_power),
+                ("rbf_smoothing", self.rbf_smoothing),
+                ("rbf_neighbours", self.rbf_neighbours),
+                ("gp_length_scale", self.gp_length_scale),
+            )
+            if value is not None
+        }
+
+
+class GridRequest(_Strict):
+    """Dense grid: spacing, or an explicit number of columns and rows."""
+
+    spacing_m: float | None = Field(default=None, gt=0.1, le=50)
+    cols: int | None = Field(default=None, ge=2, le=40)
+    rows: int | None = Field(default=None, ge=2, le=40)
+    samples_per_point: int = Field(default=1, ge=1, le=20)
+
+
+class SurveyStartRequest(_Strict):
+    label: str | None = Field(default=None, max_length=120)
+
+
+class SurveyActivateRequest(_Strict):
+    survey_id: int = Field(ge=1)
+
+
+class RxRequest(_Strict):
+    x: float
+    y: float
 
 
 class SettingsRequest(_Strict):
@@ -156,6 +201,8 @@ REQUIRED_SNAPSHOT_KEYS = (
     "status",
     "tx",
     "room",
+    "survey",
+    "distance",
     "points",
     "recording",
     "heatmap",

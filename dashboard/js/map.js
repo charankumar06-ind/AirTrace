@@ -102,6 +102,7 @@ export function createMap(canvas, handlers = {}) {
     heat: null,
     points: [],
     tx: null,
+    rx: null,
     pin: null,
     suggestion: null,
     liveRssi: null,
@@ -433,7 +434,22 @@ export function createMap(canvas, handlers = {}) {
       );
     }
 
-    // Room dimensions label along bottom edge
+    // Crisp room edge with a soft accent glow.
+    if (data.room) {
+      const poly = data.room.outline.map(([x, y]) => toScreen(x, y));
+      ctx.save();
+      ctx.beginPath();
+      poly.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      ctx.strokeStyle = isDark ? "rgba(45, 212, 191, 0.5)" : "rgba(15, 118, 110, 0.5)";
+      ctx.lineWidth = 1.6;
+      ctx.shadowColor = isDark ? "rgba(45, 212, 191, 0.35)" : "rgba(15, 118, 110, 0.25)";
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Room dimensions along the bottom and left edges.
     if (data.room && data.room.width_m && data.room.depth_m) {
       const [bx0, by0] = toScreen(size.minX, size.minY);
       const [bx1] = toScreen(size.minX + size.w, size.minY);
@@ -441,7 +457,14 @@ export function createMap(canvas, handlers = {}) {
       ctx.fillStyle = themeCol("--muted");
       ctx.font = "600 10.5px 'Segoe UI', system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(`${data.room.width_m.toFixed(1)} m × ${data.room.depth_m.toFixed(1)} m`, (bx0 + bx1) / 2, by0 + 16);
+      ctx.fillText(`${data.room.width_m.toFixed(1)} m`, (bx0 + bx1) / 2, by0 + 16);
+
+      const [lx, ly0] = toScreen(size.minX, size.minY);
+      const [, ly1] = toScreen(size.minX, size.minY + size.h);
+      ctx.translate(lx - 16, (ly0 + ly1) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = "center";
+      ctx.fillText(`${data.room.depth_m.toFixed(1)} m`, 0, 0);
       ctx.restore();
     }
 
@@ -508,6 +531,25 @@ export function createMap(canvas, handlers = {}) {
       ctx.font = "700 10.5px 'Segoe UI', system-ui, sans-serif";
       ctx.fillStyle = "#ef4444";
       ctx.fillText("TX", tx + 13, ty + 4);
+      ctx.restore();
+    }
+
+    // Receiver mark: where the measurement was taken
+    if (data.rx && data.rx.available) {
+      const [rx, ry] = toScreen(data.rx.x, data.rx.y);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(rx, ry, 9, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(96, 165, 250, 0.18)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(96, 165, 250, 0.9)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = "700 10.5px 'Segoe UI', system-ui, sans-serif";
+      ctx.fillStyle = "#60a5fa";
+      ctx.fillText("RX", rx + 12, ry + 4);
       ctx.restore();
     }
 
