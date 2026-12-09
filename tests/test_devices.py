@@ -210,6 +210,7 @@ def test_hardware_states_b_through_g() -> None:
     assert hw_c["code"] == "no_hello"
     assert hw_c["ports"][0]["vid_pid"] == "10C4:EA60"
     assert hw_c["ports"][0]["result"] == "no reply"
+    assert "v4 firmware" in hw_c["hint"] and "v2" not in hw_c["hint"]
 
     # (d) RX found, no packets yet
     table.observe_hello(_rx_hello(6), 2.0, "COM5")

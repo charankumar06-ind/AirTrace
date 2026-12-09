@@ -22,6 +22,7 @@ counted and skipped; boot-ROM / banner text is ignored.
 
 from __future__ import annotations
 
+import contextlib
 from collections import deque
 from dataclasses import dataclass
 
@@ -312,6 +313,122 @@ def _has_binary_noise(text: str, *, allow_unicode: bool = False) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- #
+# Firmware v2 records (``$`` protocol, kept for boards already in the field)
+# --------------------------------------------------------------------------- #
+
+#: The v2 sketches always report this rate; the port is opened at the same rate.
+V2_BAUD = 115200
+#: ``$STATUS`` reports the *source* MAC, not the board's own MAC. Only ``$BOOT``
+#: carries the board MAC, so remember it between the two lines.
+_V2_OWN_MAC: str | None = None
+
+
+def reset_v2_state() -> None:
+    """Forget the remembered v2 board MAC (tests and reconnect)."""
+    global _V2_OWN_MAC
+    _V2_OWN_MAC = None
+
+
+def _v2_sample(fields: list[str]) -> Line | None:
+    """``$SAMPLE,<id>,<src>,<ch>,<mac>,<n>,<avg>,<min>,<max>,<lost>,<loss_pct>,
+    <quality>,<alive>,<dur_ms>,<uptime_ms>,<status>``
+
+    Only an AP sample becomes a router window: it is one measurement of one
+    router, which is exactly what ``R`` carries. An ESPNOW sample repeats the
+    link packets that already arrive as ``$RX``, so it is ignored.
+    """
+    if len(fields) != 16:
+        raise ValueError("$SAMPLE needs 16 fields")
+    source = fields[2].strip().upper()
+    if source != "AP":
+        return None
+    count = _integer(fields[5], 0, MAX_SEQ)
+    if count == 0:
+        mean = 0.0
+        low = high = 0
+        link_rssi = RSSI_MIN_DBM
+    else:
+        mean = float(fields[6])
+        low = _integer(fields[7], RSSI_MIN_DBM, RSSI_MAX_DBM)
+        high = _integer(fields[8], RSSI_MIN_DBM, RSSI_MAX_DBM)
+        link_rssi = max(RSSI_MIN_DBM, min(RSSI_MAX_DBM, int(round(mean))))
+    return RouterWindow(
+        seq=_integer(fields[1], 0, MAX_SEQ),
+        mean_dbm=mean,
+        min_dbm=low,
+        max_dbm=high,
+        count=count,
+        bssid=normalise_mac(fields[4]),
+        channel=_integer(fields[3], 1, 14),
+        tx_ms=_integer(fields[13], 0, MAX_MS),
+        rx_ms=_integer(fields[14], 0, MAX_MS),
+        link_rssi=link_rssi,
+        src_mac=normalise_mac(fields[4]),
+    )
+
+
+def _parse_v2(line: str) -> Line | None:
+    """Translate one ``$`` line from the v2.0 sketches into a v4 record."""
+    global _V2_OWN_MAC
+    fields = [part.strip() for part in line.split(",")]
+    tag = fields[0].upper()
+
+    if tag == "$BOOT" and len(fields) >= 4 and fields[1].upper() == "RX":
+        with contextlib.suppress(ValueError):
+            _V2_OWN_MAC = normalise_mac(fields[3])
+        return None
+
+    if tag == "$STATUS" and len(fields) == 12 and fields[1].upper() == "RX":
+        # The board's own MAC when $BOOT was seen; the source MAC otherwise.
+        mac = _V2_OWN_MAC or normalise_mac(fields[5])
+        return HelloLine(
+            role="RX",
+            identifier=mac,
+            mac=mac,
+            channel=_integer(fields[4], 1, 14),
+            baud=V2_BAUD,
+            firmware=fields[2] or "v2",
+        )
+
+    if tag == "$RX" and len(fields) == 7:
+        return LinkSummary(
+            seq=_integer(fields[5], 0, MAX_SEQ),
+            rssi=_integer(fields[6], RSSI_MIN_DBM, RSSI_MAX_DBM),
+            tx_ms=0,
+            rx_ms=_integer(fields[1], 0, MAX_MS),
+            src_mac=normalise_mac(fields[4]),
+        )
+
+    if tag == "$SAMPLE":
+        return _v2_sample(fields)
+
+    if tag == "$AP" and len(fields) == 6:
+        return ApScanLine(
+            bssid=normalise_mac(fields[2]),
+            channel=_integer(fields[4], 1, 196),
+            rssi=_integer(fields[3], RSSI_MIN_DBM, RSSI_MAX_DBM),
+            ssid=fields[1],
+        )
+
+    if tag == "$ACK" and len(fields) == 3 and fields[1]:
+        return AckLine(command=fields[1].upper(), value=fields[2])
+
+    if tag == "$ERR" and len(fields) == 3 and fields[1]:
+        return ErrorLine(role="RX", message=f"{fields[1]}: {fields[2]}")
+
+    if tag == "$TXSTAT" and len(fields) == 9:
+        return TxStatsLine(
+            tx_ms=_integer(fields[1], 0, MAX_MS),
+            sent_ok=_integer(fields[6], 0, MAX_SEQ),
+            failed=_integer(fields[7], 0, MAX_SEQ),
+            seq=_integer(fields[2], 0, MAX_SEQ),
+        )
+
+    # $BOOT, $SCAN_BEGIN and $SCAN_END carry nothing the v4 records need.
+    return None
+
+
 def parse_line(text: str) -> Line | None:
     """Parse one line; ``None`` means the line is ignored (banner, blank, or ``C,``).
 
@@ -328,6 +445,10 @@ def parse_line(text: str) -> Line | None:
     # C, lines are silently ignored (counted as ignored in DEBUG).
     if line.startswith("C,"):
         return None
+
+    # v2.0 sketches: every machine line starts with '$'.
+    if line.startswith("$"):
+        return _parse_v2(line)
 
     if line.startswith("HELLO,"):
         fields = [part.strip() for part in line.split(",")]
@@ -564,4 +685,5 @@ __all__ = [
     "TxStatusLine",
     "normalise_mac",
     "parse_line",
+    "reset_v2_state",
 ]

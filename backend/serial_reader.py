@@ -29,6 +29,7 @@ from backend.devices import (
     scan_devices,
 )
 from backend.lines import LineParser
+from backend.v2 import V2Driver
 
 LOG = logging.getLogger("airtrace.serial")
 RETRY_INTERVAL_S = 1.0
@@ -95,6 +96,9 @@ class SerialReader:
         self._lock = threading.Lock()
         self._parser: LineParser = LineParser()
         self._debug_window: deque[tuple[float, int]] = deque(maxlen=40)
+        #: v2.0 boards are silent until asked, so the reader drives them.
+        self._v2 = V2Driver()
+        self._v2_buffer = bytearray()
 
     @property
     def active_port(self) -> str | None:
@@ -180,6 +184,8 @@ class SerialReader:
                     self.stats.reconnects += 1
                 LOG.info("opened %s at %d baud", port, baud)
                 self._emit_event("connected", port)
+                self._v2.reset()
+                self._v2_buffer.clear()
                 with self._lock:
                     is_manual = self._configured_port is not None
                 if not is_manual:
@@ -194,10 +200,14 @@ class SerialReader:
                     if (wanted and wanted != port) or wanted_baud != baud:
                         break
                     data = handle.read(4096)
-                    if not data:
-                        continue
-                    self.stats.bytes_read += len(data)
-                    self._loop.call_soon_threadsafe(self._push, port, data)
+                    if data:
+                        self.stats.bytes_read += len(data)
+                        self._observe_v2(data)
+                        self._loop.call_soon_threadsafe(self._push, port, data)
+                    for command in self._v2.commands(time.monotonic()):
+                        with suppress(Exception):
+                            handle.write(command)
+                            handle.flush()
             except (serial.SerialException, OSError) as error:
                 message = PORT_BUSY_MSG if is_port_busy_error(error) else str(error)
                 self.stats.errors.append(message)
@@ -215,6 +225,16 @@ class SerialReader:
                     with suppress(Exception):
                         handle.close()
             self._stop.wait(RETRY_INTERVAL_S)
+
+    def _observe_v2(self, data: bytes) -> None:
+        """Feed raw lines to the v2 driver; it ignores everything but ``$`` lines."""
+        self._v2_buffer.extend(data)
+        while b"\n" in self._v2_buffer:
+            raw, _, rest = self._v2_buffer.partition(b"\n")
+            self._v2_buffer = bytearray(rest)
+            self._v2.observe(raw.decode("ascii", errors="replace"))
+        if len(self._v2_buffer) > 4096:
+            del self._v2_buffer[:-512]
 
     def debug_snapshot(self, now: float | None = None) -> dict[str, object]:
         """Last raw lines plus malformed/ignored counts and parse rate."""

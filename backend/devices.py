@@ -261,6 +261,7 @@ def probe_port(
         bytes_received = 0
         first_line: str | None = None
         v1_seen = False
+        v2_asked = False
         rx_evidence = False
         first_rx_at: float | None = None
         rx_hello: HelloLine | None = None
@@ -300,6 +301,16 @@ def probe_port(
                     first_line = text[:80]
                 if _looks_like_v1_line(text):
                     v1_seen = True
+
+                # A v2.0 board answers '?' with $ERR; ask it properly once.
+                if text.startswith("$") and not v2_asked:
+                    v2_asked = True
+                    with contextlib.suppress(Exception):
+                        handle.write(b"HELLO\n")
+                        handle.flush()
+                if text.startswith("$BOOT,TX") or text.startswith("$TXSTAT"):
+                    tx_evidence = True
+                    break
 
                 # Accept C, and S,TX lines even though LineParser ignores C, / rejects S,TX.
                 if text.startswith("C,"):
@@ -788,9 +799,9 @@ class DeviceTable:
                 "v1 firmware" in str(row.get("result") or "").lower() for row in scan_ports
             )
             no_hello_hint = (
-                "One or more ports look like v1 firmware — flash the v2 sketch (115200 baud)."
+                "One or more ports look like v1 firmware — flash the v4 RX sketch (115200 baud)."
                 if has_v1
-                else "Close the Arduino Serial Monitor; check the RX has the v2 firmware; "
+                else "Close the Arduino Serial Monitor; check the RX has the v4 firmware; "
                 "baud 115200."
             )
             return {
