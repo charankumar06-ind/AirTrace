@@ -592,7 +592,9 @@ function updateRecording(snap) {
   $("record-cancel").hidden = !active;
   if (active) {
     $("record-bar").style.width = `${Math.round((recording.progress || 0) * 100)}%`;
-    $("record-samples").textContent = `${recording.samples || 0} samples`;
+    $("record-samples").textContent = recording.target_samples
+      ? `${recording.samples || 0}/${recording.target_samples} samples`
+      : `${recording.samples || 0} samples`;
     $("record-median").textContent = recording.median_dbm === null ? "— dBm" : `${recording.median_dbm} dBm`;
     $("record-btn").disabled = true;
     $("record-btn").textContent = `${Math.round((recording.progress || 0) * 100)}%`;
@@ -750,12 +752,13 @@ function renderGrid() {
     return;
   }
   label.textContent = `${grid.completed}/${grid.total} done`;
+  const failed = grid.failed ? ` ${grid.failed} failed spot${grid.failed === 1 ? "" : "s"} can be retried.` : "";
   if (grid.pending === 0) {
     status.textContent = "All grid positions measured.";
   } else if (grid.completed > 0) {
-    status.textContent = `${grid.pending} positions left — resume the survey where you stopped (${grid.spacing_m} m spacing).`;
+    status.textContent = `${grid.pending} positions left — resume the survey where you stopped (${grid.spacing_m} m spacing).${failed}`;
   } else {
-    status.textContent = `${grid.total} positions at ${grid.spacing_m} m spacing. Press “Next pending spot”.`;
+    status.textContent = `${grid.total} positions at ${grid.spacing_m} m spacing. Press “Next pending spot”.${failed}`;
   }
 }
 
@@ -916,6 +919,26 @@ $("grid-clear")?.addEventListener("click", async () => {
 /* points                                                              */
 /* ------------------------------------------------------------------ */
 
+function pointMetaTitle(point) {
+  const parts = [];
+  if (point.mean_dbm !== null && point.mean_dbm !== undefined) {
+    parts.push(`mean ${fmt(point.mean_dbm, 1)} dBm`);
+  }
+  if (point.min_dbm !== null && point.min_dbm !== undefined) {
+    parts.push(`min ${fmt(point.min_dbm, 0)} dBm`);
+  }
+  if (point.max_dbm !== null && point.max_dbm !== undefined) {
+    parts.push(`max ${fmt(point.max_dbm, 0)} dBm`);
+  }
+  if (point.bssid) parts.push(`BSSID ${point.bssid}`);
+  if (point.loss_estimated) {
+    parts.push(`loss ${point.loss_basis || "estimated"}`);
+  }
+  if (point.tx_alive === false) parts.push("TX not heard in the last 2 s");
+  if (point.rx_alive === false) parts.push("RX not heard in the last 2 s");
+  return parts.join(" · ") || "Measured point";
+}
+
 function renderPoints() {
   const list = $("points-list");
   const points = state.points || [];
@@ -931,8 +954,8 @@ function renderPoints() {
           <span class="point-dbm">${dbm(point.median_dbm, 0)} dBm</span>
           <span class="quality quality-${point.quality}">${point.quality}</span>
         </div>
-        <div class="point-meta muted small">
-          ${point.samples} samples · ${fmt(point.loss_pct, 1)}% loss · ${escapeHtml(point.source_type || "esp_now_link")}${point.channel ? ` · ch ${point.channel}` : ""}
+        <div class="point-meta muted small" title="${escapeHtml(pointMetaTitle(point))}">
+          ${point.samples} samples${point.loss_estimated ? " (estimated loss)" : ""} · ${fmt(point.loss_pct, 1)}% loss${point.loss_estimated ? " (est.)" : ""} · ${escapeHtml(point.source_type || "esp_now_link")}${point.channel ? ` · ch ${point.channel}` : ""}
         </div>
         <div class="point-actions">
           <button type="button" data-action="rerecord" title="Re-record this spot">Re-record</button>
@@ -1094,6 +1117,9 @@ $("record-btn").addEventListener("click", async () => {
           rx_height_m: Number.isFinite(height) && height >= 0 ? height : null,
           point_id: state.rerecordId || null,
           bssid: targetNetwork?.bssid || null,
+          samples: state.survey?.grid?.exists
+            ? Number(state.survey.grid.samples_per_point || 1)
+            : null,
         }),
       });
       $("record-btn").disabled = true;
@@ -1917,6 +1943,11 @@ $("mode-hardware")?.addEventListener("click", () => setSourceMode("hardware"));
 
 let cachedWifiNetworks = [];
 
+// The ESP32 radio measures 2.4 GHz only (channels 1-13).
+function isFiveGhz(network) {
+  return network?.band === "5 GHz" || Number(network?.channel || 0) > 13;
+}
+
 function updateTargetWifiStatus() {
   const select = $("target-wifi-select");
   const statusEl = $("target-wifi-status");
@@ -1927,7 +1958,9 @@ function updateTargetWifiStatus() {
     statusEl.textContent = "Using ESP32 receiver link.";
     return;
   }
-  const matches = cachedWifiNetworks.filter((n) => (n.ssid || "") === ssid);
+  const matches = cachedWifiNetworks.filter(
+    (n) => (n.ssid || "") === ssid && !isFiveGhz(n)
+  );
   if (!matches.length) {
     statusEl.textContent = `"${ssid}" not detected — Low strength (out of range or far).`;
     statusEl.classList.add("is-low");
@@ -1957,11 +1990,19 @@ async function refreshTargetWifiList(rescan = false) {
     const data = await api(rescan ? "/api/wifi/scan" : "/api/wifi/networks");
     cachedWifiNetworks = data.networks || [];
     const current = select.value;
-    const ssids = [...new Set(cachedWifiNetworks.map((n) => n.ssid).filter(Boolean))].sort((a, b) =>
+    const measurable = cachedWifiNetworks.filter((n) => !isFiveGhz(n));
+    const ssids = [...new Set(measurable.map((n) => n.ssid).filter(Boolean))].sort((a, b) =>
       a.localeCompare(b)
     );
     select.innerHTML = `<option value="">ESP-NOW Link (default)</option>` +
       ssids.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
+    const note = $("target-wifi-band-note");
+    if (note) {
+      const hidden = cachedWifiNetworks.filter((n) => isFiveGhz(n)).length;
+      note.textContent = hidden
+        ? `${hidden} 5 GHz network${hidden === 1 ? "" : "s"} hidden — the ESP32 measures only channels 1–13.`
+        : "Only 2.4 GHz networks (channels 1–13) can be measured by the ESP32.";
+    }
     if (current) select.value = current;
     updateTargetWifiStatus();
   } catch {
