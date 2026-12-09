@@ -235,3 +235,40 @@ The dashboard shows exactly one of these:
 9. `esp_now_send` to the broadcast peer accepts a 32-byte payload at 4 Hz while
    promiscuous mode is on.
 10. The RX's 128-entry queue is enough at 50 packets/s with a 50-per-loop drain.
+
+---
+
+## 7. v2.0 firmware (legacy `$` protocol)
+
+Boards flashed with the older `AirTrace RX/TX firmware v2.0` speak a different
+protocol: every machine line starts with `$`, and the receiver is silent until it
+is asked. The host keeps working with them; nothing on the v4 side changes.
+
+### Reading
+
+| v2.0 line | Becomes | Notes |
+|---|---|---|
+| `$BOOT,RX,<fw>,<mac>` | — | Only the board's own MAC is remembered here |
+| `$STATUS,RX,...` | `HELLO,RX` | 1 Hz; keeps the RX `ONLINE` |
+| `$RX,...` | `P` | One link packet |
+| `$SAMPLE,...` with `src=AP` | `R` | One router window; `n` is `count`, `NA` fields mean `count=0` |
+| `$SAMPLE,...` with `src=ESPNOW` | — | Repeats packets that already arrive as `$RX` |
+| `$AP,...` | `A` | One network from `SCAN` |
+| `$ACK,...` / `$ERR,...` | `ACK` / `ERR,RX` | |
+| `$TXSTAT,...` | `S,TX` | Only when the TX is on USB |
+
+### Writing
+
+The host sends: `HELLO` once, `STATUS` every second, `STREAM 1` in ESPNOW mode,
+and one `SAMPLE <id> 5 1000` after another in AP mode.
+
+### Limits
+
+1. `STREAM` sends at most 5 lines per second. If the TX sends faster (for
+   example `RATE 100`), the sequence numbers show gaps and the link loss reads
+   about 50%. Set the TX to `RATE 200` for a true reading.
+2. v2.0 has no `MODE`/`CH`/`BSSID` commands for the host and no `ATC1` config
+   beacon. The host follows the RX's own `SOURCE`: set `SOURCE AP <bssid> <ch>`
+   on the RX with the Arduino Serial Monitor, then the host samples it.
+3. There is no `CFG`/`ACK` handshake, no TX state, mode or power, and no
+   `cfg_id`, so those panels stay empty.
