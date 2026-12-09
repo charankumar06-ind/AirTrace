@@ -530,6 +530,9 @@ class _Source:
     first_seen: float = 0.0
     last_seen: float = 0.0
     packets: int = 0
+    #: True when the packets come from a v2 stream, which skips packets on
+    #: purpose, so sequence gaps say nothing about loss.
+    thinned: bool = False
     rssi: deque[int] = field(default_factory=lambda: deque(maxlen=400))
     tracker: LinkTracker = field(default_factory=lambda: LinkTracker(window_s=LINK_WINDOW_S))
 
@@ -701,7 +704,10 @@ class DeviceTable:
         source.packets += 1
         source.last_seen = now
         source.rssi.append(int(line.rssi))
-        source.tracker.observe(line.seq, now)
+        if line.source == "v2":
+            source.thinned = True
+        else:
+            source.tracker.observe(line.seq, now)
         self.recent_packets.append(
             {
                 "ts": _iso(time.time()),
@@ -836,13 +842,17 @@ class DeviceTable:
 
         if selected is not None and (now - selected.last_seen) <= ONLINE_AFTER_S:
             pps = selected.tracker.pps(now)
-            loss = selected.tracker.loss_pct(now)
+            # A v2 stream is 5 lines/s, so its gaps are not loss and no loss can
+            # be measured from it.
+            loss_text = (
+                "" if selected.thinned else f" · {selected.tracker.loss_pct(now):.1f}% loss"
+            )
             return {
                 "code": "ok",
                 "title": "Hardware OK",
                 "message": (
                     f"RX {rx_port} (MAC {rx_mac}, fw {rx_fw}, ch {rx_ch}) · "
-                    f"TX {selected.mac} · {pps:.1f} pkt/s · {loss:.1f}% loss"
+                    f"TX {selected.mac} · {pps:.1f} pkt/s{loss_text}"
                 ),
                 "hint": None,
                 "ports": scan_ports,
@@ -938,7 +948,7 @@ class DeviceTable:
                     "status": status,
                     "packets": source.packets,
                     "pps": source.tracker.pps(now),
-                    "loss_pct": source.tracker.loss_pct(now),
+                    "loss_pct": None if source.thinned else source.tracker.loss_pct(now),
                     "rssi": last_rssi,
                     "rssi_median": median,
                     "first_seen_age_s": round(max(0.0, now - source.first_seen), 1),

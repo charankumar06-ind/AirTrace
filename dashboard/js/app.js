@@ -428,7 +428,8 @@ function updateChrome(snap) {
       txRxEl.textContent = `${Number(distance.distance_m).toFixed(2)} m`;
       txRxEl.title = `Mapped positions: TX (${distance.tx.x.toFixed(2)}, ${distance.tx.y.toFixed(2)}) m, RX (${distance.rx.x.toFixed(2)}, ${distance.rx.y.toFixed(2)}) m`;
     } else {
-      txRxEl.textContent = "unavailable";
+      // Say what is missing, not just that the number is unavailable.
+      txRxEl.textContent = distance?.tx?.placed ? "mark RX" : "place TX";
       txRxEl.title = distance?.reason || "Distance unavailable: place the TX and mark the RX.";
     }
   }
@@ -736,7 +737,9 @@ function renderStats() {
     : "not set";
   $("stat-distance").textContent = distance.available
     ? `${Number(distance.distance_m).toFixed(2)} m`
-    : "Distance unavailable";
+    : distance.tx?.placed
+      ? "mark RX on map"
+      : "place TX first";
   $("stat-source").textContent =
     `${survey.source_type || "—"}${heat.method === "direct" ? " · measured only" : " · interpolated"}`;
 }

@@ -264,9 +264,10 @@ and one `SAMPLE <id> 5 1000` after another in AP mode.
 
 ### Limits
 
-1. `STREAM` sends at most 5 lines per second. If the TX sends faster (for
-   example `RATE 100`), the sequence numbers show gaps and the link loss reads
-   about 50%. Set the TX to `RATE 200` for a true reading.
+1. `STREAM` sends at most 5 lines per second, so the sequence numbers have
+   gaps that are not lost packets. The app therefore shows no link loss for a
+   v2 stream (`—` in Packet accuracy), and a recording reports 0% loss from the
+   packet counters. Only an AP `SAMPLE` carries a true loss figure.
 2. v2.0 has no `MODE`/`CH`/`BSSID` commands for the host and no `ATC1` config
    beacon. The host follows the RX's own `SOURCE`: set `SOURCE AP <bssid> <ch>`
    on the RX with the Arduino Serial Monitor, then the host samples it.

@@ -392,12 +392,15 @@ def _parse_v2(line: str) -> Line | None:
         )
 
     if tag == "$RX" and len(fields) == 7:
+        # ``source="v2"``: the stream is capped at 5 lines/s, so a gap in the
+        # sequence numbers is not a lost packet. Do not count it as loss.
         return LinkSummary(
             seq=_integer(fields[5], 0, MAX_SEQ),
             rssi=_integer(fields[6], RSSI_MIN_DBM, RSSI_MAX_DBM),
             tx_ms=0,
             rx_ms=_integer(fields[1], 0, MAX_MS),
             src_mac=normalise_mac(fields[4]),
+            source="v2",
         )
 
     if tag == "$SAMPLE":

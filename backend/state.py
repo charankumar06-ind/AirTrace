@@ -230,7 +230,11 @@ class RuntimeState:
                 self._last_selected_pkt_t = now
                 self._last_rssi = int(item.rssi)
                 self._rssi_history.append((now, float(item.rssi)))
-                self.survey.add(now, float(item.rssi), item.src_mac, seq=item.seq)
+                # A v2 stream drops packets on purpose; its gaps are not loss.
+                self.survey.add(
+                    now, float(item.rssi), item.src_mac,
+                    seq=None if item.source == "v2" else item.seq,
+                )
                 self._pending_samples.append(
                     {
                         "ts": wall,

@@ -51,6 +51,19 @@ def test_rx_line_becomes_link_summary() -> None:
     assert line.rssi == -61
     assert line.rx_ms == 394
     assert line.src_mac == "58:2a:bd:6f:c5:14"
+    # The 5 Hz stream skips packets, so this line must not feed loss.
+    assert line.source == "v2"
+
+
+def test_v2_stream_reports_no_loss() -> None:
+    from backend.devices import DeviceTable
+
+    table = DeviceTable()
+    for index, seq in enumerate((2, 4, 6, 8)):
+        table.observe_packet(parse_line(RX.replace(",42,", f",{seq},")), 1.0 + index * 0.2)
+    snapshot = table.snapshot(2.0)
+    assert snapshot["sources"][0]["packets"] == 4
+    assert snapshot["sources"][0]["loss_pct"] is None
 
 
 def test_ap_sample_becomes_router_window() -> None:
