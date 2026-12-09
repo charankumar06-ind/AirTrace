@@ -34,8 +34,8 @@
 
 // ============================================================ configuration
 #define BAUD                 115200
-#define FW_VERSION           "4.0.0"
-#define HELLO_INTERVAL_MS    2000
+#define FW_VERSION           "4.1.0"
+#define HELLO_INTERVAL_MS    1000    // shorter than the host's 2 s liveness window
 #define STATUS_INTERVAL_MS   5000
 #define BEACON_INTERVAL_MS   250     // ATC1 config beacon, 4 per second
 #define CMD_TIMEOUT_MS       2000    // a half-typed command is discarded
