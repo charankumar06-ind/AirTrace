@@ -75,9 +75,19 @@ def build_spec(
 
 
 def progress(
-    spec: dict[str, Any] | None, points: list[dict[str, Any]], *, tolerance_m: float | None = None
+    spec: dict[str, Any] | None,
+    points: list[dict[str, Any]],
+    *,
+    tolerance_m: float | None = None,
+    failures: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Match recorded points to grid targets and report done/pending/next."""
+    """Match recorded points to grid targets and report done/pending/next.
+
+    A target with no stored point stays pending. If the window ended with no
+    signal, the target is marked ``failed`` and ``retryable``: it never counts
+    as completed, and the next spot moves on to the next fresh target. When only
+    failed targets remain, the first of them is offered again.
+    """
     if not spec:
         return {
             "exists": False,
@@ -85,13 +95,16 @@ def progress(
             "total": 0,
             "completed": 0,
             "pending": 0,
+            "failed": 0,
             "next": None,
             "resume": False,
         }
+    failures = failures or {}
     targets = spec.get("targets") or []
     tol = float(tolerance_m) if tolerance_m else max(0.2, float(spec.get("spacing_m") or 1.0) * 0.3)
     out: list[dict[str, Any]] = []
     completed = 0
+    failed = 0
     for target in targets:
         near = [
             point
@@ -103,15 +116,24 @@ def progress(
         done = bool(near)
         if done:
             completed += 1
+        failure = failures.get(str(target["index"])) or failures.get(target["index"])
+        is_failed = bool(failure) and not done
+        if is_failed:
+            failed += 1
         out.append(
             {
                 **target,
                 "done": done,
+                "failed": is_failed,
+                "retryable": is_failed,
+                "failure_reason": failure.get("reason") if isinstance(failure, dict) else None,
                 "measurements": len(near),
                 "median_dbm": round(sum(values) / len(values), 1) if values else None,
             }
         )
     pending_targets = [item for item in out if not item["done"]]
+    fresh = [item for item in pending_targets if not item["failed"]]
+    next_target = fresh[0] if fresh else (pending_targets[0] if pending_targets else None)
     return {
         "exists": True,
         "label": spec.get("label") or "Dense grid",
@@ -124,6 +146,7 @@ def progress(
         "total": len(out),
         "completed": completed,
         "pending": len(pending_targets),
-        "next": pending_targets[0] if pending_targets else None,
+        "failed": failed,
+        "next": next_target,
         "resume": 0 < completed < len(out),
     }

@@ -33,6 +33,7 @@ TX_KEY = "tx_v6"
 RX_KEY = "rx_v8"
 ACTIVE_SURVEY_KEY = "active_survey_v8"
 GRID_KEY_PREFIX = "grid_v8"
+GRID_FAIL_KEY_PREFIX = "grid_fail_v8"
 
 
 def _utc_iso() -> str:
@@ -256,6 +257,9 @@ class SurveyV6:
         if previous_id is not None:
             removed = self.store.clear_points(self.source, previous_id)
             self.store.clear_measurements(previous_id)
+            with suppress(Exception):
+                self.store.set_setting(f"{GRID_KEY_PREFIX}:{previous_id}", None)
+                self.store.set_setting(f"{GRID_FAIL_KEY_PREFIX}:{previous_id}", None)
             try:
                 self.store.update_survey(
                     previous_id,
@@ -291,6 +295,7 @@ class SurveyV6:
         removed = self.store.delete_survey(int(survey_id))
         with suppress(Exception):
             self.store.set_setting(f"{GRID_KEY_PREFIX}:{int(survey_id)}", None)
+            self.store.set_setting(f"{GRID_FAIL_KEY_PREFIX}:{int(survey_id)}", None)
         return {"deleted": int(survey_id), **removed}
 
     # -- measurement method ------------------------------------------------ #
@@ -344,20 +349,64 @@ class SurveyV6:
         if key is None:
             raise ValueError("No active survey to attach the grid to.")
         self.store.set_setting(key, spec)
+        with suppress(Exception):
+            self.store.set_setting(self._grid_fail_key(), None)
         return self.grid_payload()
 
     def clear_grid(self) -> dict[str, Any]:
         key = self._grid_key()
         if key is not None:
             self.store.set_setting(key, None)
+            with suppress(Exception):
+                self.store.set_setting(self._grid_fail_key(), None)
         return self.grid_payload()
+
+    def _grid_fail_key(self) -> str | None:
+        if self.active_survey_id is None:
+            return None
+        return f"{GRID_FAIL_KEY_PREFIX}:{self.active_survey_id}"
+
+    def grid_failures(self) -> dict[str, Any]:
+        key = self._grid_fail_key()
+        stored = self.store.get_setting(key) if key else None
+        return stored if isinstance(stored, dict) else {}
+
+    def _note_grid_failure(self, x: float, y: float, reason: str) -> None:
+        """Mark the grid target at this spot as failed but retryable."""
+        key = self._grid_fail_key()
+        grid_key = self._grid_key()
+        if key is None or grid_key is None:
+            return
+        spec = self.store.get_setting(grid_key)
+        if not isinstance(spec, dict):
+            return
+        tolerance = max(0.2, float(spec.get("spacing_m") or 1.0) * 0.3)
+        target = next(
+            (
+                item
+                for item in spec.get("targets") or []
+                if math.hypot(float(item["x"]) - x, float(item["y"]) - y) <= tolerance
+            ),
+            None,
+        )
+        if target is None:
+            return
+        failures = self.grid_failures()
+        failures[str(target["index"])] = {
+            "at": _utc_iso(),
+            "reason": reason[:200],
+            "x": target["x"],
+            "y": target["y"],
+        }
+        with suppress(Exception):
+            self.store.set_setting(key, failures)
 
     def grid_payload(self) -> dict[str, Any]:
         key = self._grid_key()
         spec = self.store.get_setting(key) if key else None
         if not isinstance(spec, dict):
             spec = None
-        return grid_survey.progress(spec, self.points)
+        return grid_survey.progress(spec, self.points, failures=self.grid_failures())
 
     def reload_points(self, *, migrate: bool = False) -> None:
         if migrate:
@@ -580,6 +629,8 @@ class SurveyV6:
         channel: int | None = None,
         bssid: str | None = None,
         source_type: str = "esp_now_link",
+        target_samples: int | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if self.recorder is not None:
             raise ValueError("A recording is already running — wait for it to finish or cancel it.")
@@ -596,6 +647,22 @@ class SurveyV6:
                 raise ValueError("That point no longer exists.")
         duration = float(seconds) if seconds is not None else self.config.survey.record_seconds
         duration = max(5.0, min(600.0, duration))
+        target = None if target_samples is None else max(1, int(target_samples))
+        if target is not None:
+            if timeout_s is not None:
+                window_timeout = max(1.0, float(timeout_s))
+            else:
+                # Two seconds past the expected time for N readings.
+                rate = (
+                    float(self.config.wifi.tx_rate_hz)
+                    if source_type == "esp_now_link"
+                    else 1.0 / points_mod.BEACON_INTERVAL_S
+                )
+                window_timeout = max(
+                    points_mod.DEFAULT_WINDOW_TIMEOUT_S, target / max(1.0, rate) + 2.0
+                )
+        else:
+            window_timeout = None if timeout_s is None else max(1.0, float(timeout_s))
         height = self.config.survey.rx_height_m if rx_height_m is None else float(rx_height_m)
         self.recorder = PointRecorder(
             x=float(x),
@@ -612,6 +679,8 @@ class SurveyV6:
             channel=channel,
             bssid=bssid,
             source_type=source_type,
+            target_samples=target,
+            timeout_s=window_timeout,
         )
         self.rx_x = round(float(x), 3)
         self.rx_y = round(float(y), 3)
@@ -625,9 +694,17 @@ class SurveyV6:
         self.last_result = None
         return self.recorder.progress(now)
 
-    def add(self, now: float, rssi: float, src_mac: str | None = None) -> None:
+    def add(
+        self,
+        now: float,
+        rssi: float,
+        src_mac: str | None = None,
+        *,
+        seq: int | None = None,
+        count: int | None = None,
+    ) -> None:
         if self.recorder is not None:
-            self.recorder.add(now, rssi, src_mac)
+            self.recorder.add(now, rssi, src_mac, seq=seq, count=count)
 
     def cancel(self, now: float) -> dict[str, Any]:
         if self.recorder is None:
@@ -642,17 +719,38 @@ class SurveyV6:
         self.last_result = {"accepted": False, "aborted": True, "message": reason}
         return self.last_result
 
-    def tick(self, now: float, expected: int, received: int, *, stale: bool) -> None:
+    def tick(
+        self,
+        now: float,
+        expected: int,
+        received: int,
+        *,
+        stale: bool,
+        alive: dict[str, Any] | None = None,
+    ) -> None:
         recorder = self.recorder
         if recorder is None:
             return
         if stale:
             self.abort("Recording stopped: no packets for 2 s. Check the receiver and transmitter.")
             return
-        if now - recorder.started >= recorder.duration:
-            self.finish(now, expected, received)
+        elapsed = now - recorder.started
+        target_done = (
+            recorder.target_samples is not None
+            and len(recorder.rssi) >= recorder.target_samples
+            and elapsed >= recorder.discard
+        )
+        if elapsed >= recorder.window_s or target_done:
+            self.finish(now, expected, received, alive=alive)
 
-    def finish(self, now: float, expected: int, received: int) -> dict[str, Any]:
+    def finish(
+        self,
+        now: float,
+        expected: int,
+        received: int,
+        *,
+        alive: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         recorder = self.recorder
         if recorder is None:
             raise ValueError("No recording is running.")
@@ -666,8 +764,15 @@ class SurveyV6:
             max_loss_pct=self.config.survey.max_loss_pct,
             unstable_std_db=self.config.survey.unstable_std_db,
             rerecord_warn_db=self.config.survey.rerecord_warn_db,
+            strong_dbm=self.config.survey.strong_dbm,
+            weak_below_dbm=self.config.survey.weak_below_dbm,
+            alive=alive,
         )
         if not result["accepted"]:
+            if result.get("no_signal"):
+                self._note_grid_failure(
+                    float(result["x"]), float(result["y"]), str(result["message"])
+                )
             self.last_result = result
             self.last_warning = result["message"]
             return result

@@ -53,6 +53,9 @@ class PointRecordRequest(_Strict):
     rx_height_m: float | None = Field(default=None, ge=0, le=10)
     point_id: int | None = None
     bssid: str | None = Field(default=None, max_length=32)
+    #: Repeats wanted for this point (dense grid or Record action).
+    samples: int | None = Field(default=None, ge=1, le=500)
+    timeout_s: float | None = Field(default=None, ge=1, le=600)
 
 
 class PointNoteRequest(_Strict):

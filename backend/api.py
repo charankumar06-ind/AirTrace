@@ -731,6 +731,8 @@ def create_app(
                 point_id=payload.point_id,
                 channel=runtime.state.esp_channel(),
                 bssid=payload.bssid,
+                target_samples=payload.samples,
+                timeout_s=payload.timeout_s,
             )
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error

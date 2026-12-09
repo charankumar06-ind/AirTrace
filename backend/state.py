@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from backend import contracts, sources
+from backend import contracts, points, sources
 from backend.config import AppConfig, SerialConfig
 from backend.devices import DeviceTable
 from backend.lines import (
@@ -191,7 +191,12 @@ class RuntimeState:
             elif isinstance(item, RouterWindow):
                 # ROUTER mode: one weighted window, never a count=0 window.
                 for sample in self.router_source.feed(item, now):
-                    self.survey.add(now, float(sample.rssi_dbm), sample.meta.get("tx_mac"))
+                    self.survey.add(
+                        now,
+                        float(sample.rssi_dbm),
+                        sample.meta.get("tx_mac"),
+                        count=int(sample.meta.get("count") or 0),
+                    )
             elif isinstance(item, TxStatusLine):
                 self.tx_monitor.feed(item, now)
                 self.router_source.feed(item, now)
@@ -225,7 +230,7 @@ class RuntimeState:
                 self._last_selected_pkt_t = now
                 self._last_rssi = int(item.rssi)
                 self._rssi_history.append((now, float(item.rssi)))
-                self.survey.add(now, float(item.rssi), item.src_mac)
+                self.survey.add(now, float(item.rssi), item.src_mac, seq=item.seq)
                 self._pending_samples.append(
                     {
                         "ts": wall,
@@ -244,6 +249,22 @@ class RuntimeState:
         self._serial_disconnected = True
         self._last_selected_pkt_t = None
         self._last_rssi = None
+        if self.survey.recorder is not None:
+            # Port dropped mid-window: abort, store nothing, let reconnect recover.
+            self.survey.abort(
+                "Recording stopped: the serial port disconnected. Nothing was saved. "
+                "Reconnect the receiver and record the spot again."
+            )
+
+    def alive_flags(self, now: float) -> dict[str, bool]:
+        """TX and RX liveness from the last 2 s of the v4 line contract."""
+        rx_alive = self.devices.rx is not None and self.devices.is_streaming(now)
+        tx_alive = self.tx_monitor.heard(now, points.ALIVE_WINDOW_S)
+        if not tx_alive and self.router_source.last_window is not None:
+            tx_alive = (now - self.router_source.last_window) <= points.ALIVE_WINDOW_S
+        if not tx_alive and self.link_source.last_seen is not None:
+            tx_alive = (now - self.link_source.last_seen) <= points.ALIVE_WINDOW_S
+        return {"tx": bool(tx_alive), "rx": bool(rx_alive)}
 
     def sources_snapshot(self, now: float) -> dict[str, Any]:
         """Health of every v4 source, plus the RX configuration and the handshake."""
@@ -305,14 +326,17 @@ class RuntimeState:
         if wifi_summary is not None:
             self._wifi_summary = dict(wifi_summary)
 
-        status, _ = self.link_health(now)
         selected = self.devices.selected_source()
         if selected is not None:
             snap = selected.tracker.snapshot(now)
             expected, received = snap.expected, snap.received
         else:
             expected, received = 0, 0
-        self.survey.tick(now, expected, received, stale=(status == "NO DATA"))
+        alive = self.alive_flags(now)
+        # Router mode has no P lines: an R window is the liveness signal there.
+        self.survey.tick(
+            now, expected, received, stale=not (alive["tx"] and alive["rx"]), alive=alive
+        )
         self._flush_samples(now)
 
     # -- room, transmitter, recording -------------------------------------- #
@@ -381,7 +405,15 @@ class RuntimeState:
         channel: int | None = None,
         bssid: str | None = None,
         source_type: str = "esp_now_link",
+        target_samples: int | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, object]:
+        # A bad coordinate is an input error: refuse it before the hardware gate,
+        # so the message does not depend on the simulated/live device state.
+        if self.survey.room is not None and not self.survey.room.contains(x, y):
+            raise ValueError(
+                "That spot is outside the room (or inside an obstacle). Click inside the room plan."
+            )
         reason = self.can_record(now)
         if reason is not None:
             raise ValueError(reason)
@@ -401,6 +433,8 @@ class RuntimeState:
             channel=channel,
             bssid=bssid,
             source_type=source_type,
+            target_samples=target_samples,
+            timeout_s=timeout_s,
         )
 
     # -- link -------------------------------------------------------------- #

@@ -17,6 +17,13 @@ import numpy as np
 
 RECORD_CHOICES: dict[str, float] = {"quick": 15.0, "standard": 30.0, "careful": 60.0}
 
+#: A heartbeat (R, T or S) within this many seconds means the board is alive.
+ALIVE_WINDOW_S = 2.0
+#: One 802.11 beacon per 102.4 ms: the router-mode loss estimate uses this.
+BEACON_INTERVAL_S = 0.1024
+#: Default recording timeout when a target number of readings is set.
+DEFAULT_WINDOW_TIMEOUT_S = 8.0
+
 
 def iso_from_epoch(epoch_s: float) -> str:
     return (
@@ -46,17 +53,51 @@ class PointRecorder:
     source_type: str = "esp_now_link"
     wall_started: float = field(default_factory=time.time)
     rssi: list[float] = field(default_factory=list)
+    #: Repeats wanted for this point (dense grid or Record action), optional.
+    target_samples: int | None = None
+    #: Hard stop for the window; never longer than ``duration``.
+    timeout_s: float | None = None
+    #: Link-mode sequence numbers seen inside the window (gaps give the loss).
+    seqs: list[int] = field(default_factory=list)
+    #: Router-mode windows and their beacon counts.
+    router_windows: int = 0
+    router_beacons: int = 0
+    first_at: float | None = None
+    last_at: float | None = None
 
-    def add(self, now: float, rssi: float, src_mac: str | None = None) -> None:
+    @property
+    def window_s(self) -> float:
+        """The window closes at this many seconds, counted from ``started``."""
+        if self.timeout_s is None:
+            return float(self.duration)
+        return max(0.0, min(float(self.duration), float(self.timeout_s)))
+
+    def add(
+        self,
+        now: float,
+        rssi: float,
+        src_mac: str | None = None,
+        *,
+        seq: int | None = None,
+        count: int | None = None,
+    ) -> None:
         if src_mac is not None:
             if self.src_mac is None:
                 self.src_mac = src_mac
             elif src_mac != self.src_mac:
                 return
         elapsed = now - self.started
-        if elapsed < self.discard or elapsed > self.duration + 1.0:
+        if elapsed < self.discard or elapsed > self.window_s + 1.0:
             return
         self.rssi.append(float(rssi))
+        if self.first_at is None:
+            self.first_at = now
+        self.last_at = now
+        if seq is not None:
+            self.seqs.append(int(seq))
+        if count is not None:
+            self.router_windows += 1
+            self.router_beacons += max(0, int(count))
 
     @property
     def elapsed_s(self) -> float:
@@ -65,18 +106,98 @@ class PointRecorder:
     def progress(self, now: float) -> dict[str, Any]:
         elapsed = max(0.0, now - self.started)
         samples = len(self.rssi)
+        window = self.window_s
         return {
             "active": True,
             "x": round(self.x, 3),
             "y": round(self.y, 3),
             "elapsed_s": round(elapsed, 2),
-            "duration_s": round(self.duration, 1),
+            "duration_s": round(window, 1),
             "discard_s": round(self.discard, 1),
-            "progress": round(min(1.0, elapsed / self.duration), 3) if self.duration else 0.0,
+            "remaining_s": round(max(0.0, window - elapsed), 1),
+            "progress": round(min(1.0, elapsed / window), 3) if window else 0.0,
             "samples": samples,
+            "target_samples": self.target_samples,
             "median_dbm": round(float(np.median(self.rssi)), 1) if samples else None,
             "point_id": self.point_id,
         }
+
+
+def loss_accounting(
+    recorder: PointRecorder,
+    *,
+    now: float,
+    expected: int,
+    received: int,
+) -> dict[str, Any]:
+    """Lost packets (or beacons) inside the window, and how they were counted.
+
+    Link mode uses the gaps between ``P`` sequence numbers. A large backwards
+    jump is a TX or RX reboot: the old run is closed and a new one starts, so it
+    never produces a negative or huge loss. Router mode has no sequence number
+    on the beacons, so the expected count is estimated from the window length at
+    one beacon per 102.4 ms and marked as an estimate. If neither is available
+    the link counters from the devices table are used, as in v6.
+    """
+    if recorder.router_windows and not recorder.seqs:
+        span = 0.0
+        if recorder.first_at is not None and recorder.last_at is not None:
+            span = max(0.0, float(recorder.last_at) - float(recorder.first_at))
+        span = max(span, 0.25)
+        expected_beacons = int(round(span / BEACON_INTERVAL_S))
+        lost = max(0, expected_beacons - recorder.router_beacons)
+        pct = 0.0 if expected_beacons == 0 else 100.0 * lost / expected_beacons
+        return {
+            "mode": "router",
+            "expected": expected_beacons,
+            "received": int(recorder.router_beacons),
+            "lost": lost,
+            "loss_pct": round(max(0.0, min(100.0, pct)), 2),
+            "estimated": True,
+            "basis": "estimated from 102.4 ms beacons",
+        }
+
+    if recorder.seqs:
+        expected_seq = 1
+        received_seq = 1
+        reboots = 0
+        previous = recorder.seqs[0]
+        for value in recorder.seqs[1:]:
+            if value == previous:
+                continue  # a duplicate is a re-send, not a new packet
+            if value > previous:
+                expected_seq += value - previous
+            else:
+                reboots += 1  # TX or RX restart: close the run, start a new one
+                expected_seq += 1
+            previous = value
+            received_seq += 1
+        lost = max(0, expected_seq - received_seq)
+        pct = 0.0 if expected_seq == 0 else 100.0 * lost / expected_seq
+        return {
+            "mode": "link",
+            "expected": expected_seq,
+            "received": received_seq,
+            "lost": lost,
+            "loss_pct": round(max(0.0, min(100.0, pct)), 2),
+            "estimated": False,
+            "reboots": reboots,
+            "basis": "link sequence numbers",
+        }
+
+    expected_delta = max(0, expected - recorder.started_expected)
+    received_delta = max(0, received - recorder.started_received)
+    lost = max(0, expected_delta - received_delta)
+    pct = 0.0 if expected_delta == 0 else 100.0 * lost / expected_delta
+    return {
+        "mode": "link",
+        "expected": expected_delta,
+        "received": received_delta,
+        "lost": lost,
+        "loss_pct": round(max(0.0, min(100.0, pct)), 2),
+        "estimated": True,
+        "basis": "link packet counters",
+    }
 
 
 def summarize(
@@ -89,17 +210,18 @@ def summarize(
     max_loss_pct: float,
     unstable_std_db: float,
     rerecord_warn_db: float,
+    strong_dbm: float = -60.0,
+    weak_below_dbm: float = -70.0,
+    alive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Turn a finished recording into a point dict, or a rejection with reasons."""
     samples = len(recorder.rssi)
-    expected_delta = max(0, expected - recorder.started_expected)
-    received_delta = max(0, received - recorder.started_received)
-    loss_pct = (
-        0.0
-        if expected_delta == 0
-        else max(0.0, min(100.0, 100.0 * (expected_delta - received_delta) / expected_delta))
-    )
-    duration = min(recorder.duration, max(0.0, now - recorder.started))
+    accounting = loss_accounting(recorder, now=now, expected=expected, received=received)
+    loss_pct = float(accounting["loss_pct"])
+    duration = min(recorder.window_s, max(0.0, now - recorder.started))
+    alive = alive or {}
+    tx_alive = None if "tx" not in alive else bool(alive.get("tx"))
+    rx_alive = None if "rx" not in alive else bool(alive.get("rx"))
 
     reasons: list[str] = []
     if samples < min_samples:
@@ -112,20 +234,45 @@ def summarize(
         "y": round(recorder.y, 3),
         "samples": samples,
         "loss_pct": round(loss_pct, 2),
+        "loss_count": int(accounting["lost"]),
+        "loss_estimated": bool(accounting["estimated"]),
+        "loss_basis": accounting["basis"],
         "duration_s": round(duration, 2),
         "rx_height_m": recorder.rx_height_m,
         "tx_mac": recorder.src_mac,
         "point_id": recorder.point_id,
+        "source_type": recorder.source_type,
+        "channel": recorder.channel,
+        "bssid": recorder.bssid,
+        "tx_alive": tx_alive,
+        "rx_alive": rx_alive,
         "flags": {
             "source_type": recorder.source_type,
             "channel": recorder.channel,
             "bssid": recorder.bssid,
             "packet_count": samples,
             "loss_pct": round(loss_pct, 2),
+            "loss_count": int(accounting["lost"]),
+            "loss_estimated": bool(accounting["estimated"]),
+            "loss_basis": accounting["basis"],
+            "tx_alive": tx_alive,
+            "rx_alive": rx_alive,
             "tx_status": "ok" if loss_pct <= max_loss_pct else "lossy",
             "rx_status": "ok" if samples >= min_samples else "too_few_samples",
         },
     }
+    if samples == 0:
+        # No valid reading at all: never store a point, never invent an RSSI.
+        return {
+            "accepted": False,
+            "no_signal": True,
+            **base,
+            "reasons": ["no signal"],
+            "message": (
+                "No signal at this spot — nothing was saved. Move a little and "
+                "record again, or skip this position."
+            ),
+        }
     if reasons:
         return {
             "accepted": False,
@@ -162,6 +309,15 @@ def summarize(
         "mean_dbm": round(float(np.mean(values)), 2),
         "min_dbm": round(float(np.min(values)), 1),
         "max_dbm": round(float(np.max(values)), 1),
+        "quality": quality_band(median, strong_dbm, weak_below_dbm),
+        "flags": {
+            **base["flags"],
+            "quality": quality_band(median, strong_dbm, weak_below_dbm),
+            "mean_dbm": round(float(np.mean(values)), 2),
+            "min_dbm": round(float(np.min(values)), 1),
+            "max_dbm": round(float(np.max(values)), 1),
+            "std_db": round(std, 2),
+        },
         "ts": ts,
         "timestamp": iso_from_epoch(ts),
         "previous_dbm": None
@@ -224,6 +380,14 @@ def point_payload(
         "channel": flags.get("channel"),
         "bssid": flags.get("bssid"),
         "packet_count": flags.get("packet_count", int(row["samples"])),
+        "mean_dbm": flags.get("mean_dbm"),
+        "min_dbm": flags.get("min_dbm"),
+        "max_dbm": flags.get("max_dbm"),
+        "loss_count": flags.get("loss_count"),
+        "loss_estimated": bool(flags.get("loss_estimated")),
+        "loss_basis": flags.get("loss_basis"),
+        "tx_alive": flags.get("tx_alive"),
+        "rx_alive": flags.get("rx_alive"),
         "flags": flags,
     }
 
