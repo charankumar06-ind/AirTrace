@@ -34,10 +34,11 @@
 
 // ============================================================ configuration
 #define BAUD                  115200
-#define FW_VERSION            "4.0.0"
+#define FW_VERSION            "4.1.0"
 #define PACKET_INTERVAL_MS    20      // 50 packets/s in LINK mode
 #define WINDOW_INTERVAL_MS    250     // 4 router windows/s
 #define STATUS_INTERVAL_MS    1000    // 1 ATS1/s
+#define TX_STATS_INTERVAL_MS  5000    // S,TX bench line on USB
 #define HELLO_INTERVAL_MS     2000
 #define SEARCH_DWELL_MS       300     // per channel while hopping
 #define LOCK_TIMEOUT_MS       5000    // quiet this long -> back to SEARCH
@@ -83,6 +84,7 @@ static uint32_t lockAtsMs = 0;
 
 static uint32_t previousHello = 0;
 static uint32_t previousStatus = 0;
+static uint32_t previousTxStats = 0;
 static uint32_t previousWindow = 0;
 static uint32_t previousPacket = 0;
 static uint32_t searchHopMs = 0;
@@ -259,6 +261,8 @@ static void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, i
 }
 
 // ============================================================ mode switching
+static bool channelApplied = false;
+
 static void enterSearch() {
   if (state == STATE_SEARCH) return;
   state = STATE_SEARCH;
@@ -269,8 +273,6 @@ static void enterSearch() {
   searchHopMs = 0;
   printCfg();
 }
-
-static bool channelApplied = false;
 
 static void applyLock() {
   // Called from loop(): the callback only records the wanted values.
@@ -353,7 +355,7 @@ void setup() {
 
   if (!lastError[0]) Serial.println("TX_READY");
 
-  previousHello = previousStatus = millis();
+  previousHello = previousStatus = previousTxStats = millis();
   previousWindow = previousPacket = searchHopMs = millis();
   searchChannel = lastGoodChannel;
 }
@@ -437,7 +439,9 @@ void loop() {
         lo8 = (int8_t)lo;
         hi8 = (int8_t)hi;
       }
-      if (!targetAll) sendRouterWindow(now, count, meanX10, lo8, hi8);
+      // The target ALL has no BSSID to count, but the zero-count window still
+      // tells the host "TX on, router not heard".
+      sendRouterWindow(now, targetAll ? 0 : count, meanX10, lo8, hi8);
     }
   }
 
@@ -451,6 +455,13 @@ void loop() {
   if ((uint32_t)(now - previousHello) >= HELLO_INTERVAL_MS) {
     previousHello = now;
     printHello();
+  }
+
+  if ((uint32_t)(now - previousTxStats) >= TX_STATS_INTERVAL_MS) {
+    previousTxStats = now;
+    Serial.printf("S,TX,%lu,%lu,%lu,%lu\n", (unsigned long)now,
+                  (unsigned long)packetsSent, (unsigned long)packetsFailed,
+                  (unsigned long)seqNumber);
   }
 
   updateLed(now);
