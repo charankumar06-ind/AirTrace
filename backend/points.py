@@ -65,6 +65,10 @@ class PointRecorder:
     #: Beacons the receiver itself counted as lost (v2 samples only).
     router_lost: int = 0
     router_lost_known: bool = False
+    #: Packets or beacons inside the windows; the honest sample count.
+    window_n: int = 0
+    #: Where the loss figure comes from, when the board measured it itself.
+    loss_basis_hint: str | None = None
     first_at: float | None = None
     last_at: float | None = None
 
@@ -84,6 +88,7 @@ class PointRecorder:
         seq: int | None = None,
         count: int | None = None,
         lost: int | None = None,
+        basis: str | None = None,
     ) -> None:
         if src_mac is not None:
             if self.src_mac is None:
@@ -102,9 +107,22 @@ class PointRecorder:
         if count is not None:
             self.router_windows += 1
             self.router_beacons += max(0, int(count))
+            self.window_n += max(0, int(count))
         if lost is not None:
             self.router_lost_known = True
             self.router_lost += max(0, int(lost))
+        if basis:
+            self.loss_basis_hint = basis
+
+    @property
+    def window_mode(self) -> bool:
+        """True when this recording is a series of windows, not single packets."""
+        return self.router_windows > 0 and not self.seqs
+
+    @property
+    def sample_count(self) -> int:
+        """Packets or beacons received: the sum of the window counts."""
+        return self.window_n if self.window_mode else len(self.rssi)
 
     @property
     def elapsed_s(self) -> float:
@@ -112,7 +130,7 @@ class PointRecorder:
 
     def progress(self, now: float) -> dict[str, Any]:
         elapsed = max(0.0, now - self.started)
-        samples = len(self.rssi)
+        samples = self.sample_count
         window = self.window_s
         return {
             "active": True,
@@ -160,7 +178,7 @@ def loss_accounting(
                 "lost": lost,
                 "loss_pct": round(max(0.0, min(100.0, pct)), 2),
                 "estimated": False,
-                "basis": "receiver beacon count",
+                "basis": recorder.loss_basis_hint or "receiver beacon count",
             }
         span = 0.0
         if recorder.first_at is not None and recorder.last_at is not None:
@@ -237,7 +255,10 @@ def summarize(
     alive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Turn a finished recording into a point dict, or a rejection with reasons."""
-    samples = len(recorder.rssi)
+    samples = recorder.sample_count
+    value_basis = (
+        "median of window means" if recorder.window_mode else "median of packets"
+    )
     accounting = loss_accounting(recorder, now=now, expected=expected, received=received)
     loss_pct = float(accounting["loss_pct"])
     duration = min(recorder.window_s, max(0.0, now - recorder.started))
@@ -255,6 +276,7 @@ def summarize(
         "x": round(recorder.x, 3),
         "y": round(recorder.y, 3),
         "samples": samples,
+        "value_basis": value_basis,
         "loss_pct": round(loss_pct, 2),
         "loss_count": int(accounting["lost"]),
         "loss_estimated": bool(accounting["estimated"]),
@@ -273,6 +295,7 @@ def summarize(
             "channel": recorder.channel,
             "bssid": recorder.bssid,
             "packet_count": samples,
+            "value_basis": value_basis,
             "loss_pct": round(loss_pct, 2),
             "loss_count": int(accounting["lost"]),
             "loss_estimated": bool(accounting["estimated"]),
@@ -408,6 +431,7 @@ def point_payload(
         "loss_count": flags.get("loss_count"),
         "loss_estimated": bool(flags.get("loss_estimated")),
         "loss_basis": flags.get("loss_basis"),
+        "value_basis": flags.get("value_basis"),
         "tx_alive": flags.get("tx_alive"),
         "rx_alive": flags.get("rx_alive"),
         "flags": flags,

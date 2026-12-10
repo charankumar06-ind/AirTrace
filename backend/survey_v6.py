@@ -709,9 +709,12 @@ class SurveyV6:
         seq: int | None = None,
         count: int | None = None,
         lost: int | None = None,
+        basis: str | None = None,
     ) -> None:
         if self.recorder is not None:
-            self.recorder.add(now, rssi, src_mac, seq=seq, count=count, lost=lost)
+            self.recorder.add(
+                now, rssi, src_mac, seq=seq, count=count, lost=lost, basis=basis
+            )
 
     def cancel(self, now: float) -> dict[str, Any]:
         if self.recorder is None:
@@ -744,7 +747,7 @@ class SurveyV6:
         elapsed = now - recorder.started
         target_done = (
             recorder.target_samples is not None
-            and len(recorder.rssi) >= recorder.target_samples
+            and recorder.sample_count >= recorder.target_samples
             and elapsed >= recorder.discard
         )
         if elapsed >= recorder.window_s or target_done:

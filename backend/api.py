@@ -28,7 +28,7 @@ from backend import plan as plan_mod
 from backend import sources as source_mod
 from backend.config import PROJECT_ROOT, AppConfig, get_config
 from backend.devices import DeviceTable
-from backend.lines import LineParser
+from backend.lines import LineParser, normalise_mac
 from backend.schemas import (
     DeviceSelectRequest,
     GridRequest,
@@ -55,6 +55,7 @@ from backend.serial_reader import SerialReader
 from backend.simulator import SimulatedSource
 from backend.state import RuntimeState
 from backend.store import Store
+from backend.v2_tx import V2TxPort
 
 LOG = logging.getLogger("airtrace.api")
 DASHBOARD_DIR = PROJECT_ROOT / "dashboard"
@@ -63,6 +64,19 @@ TICK_S = 0.02
 
 def _utc_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _git_commit() -> str | None:
+    """Short commit of the checked-out tree, without a subprocess."""
+    git_dir = PROJECT_ROOT / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref:"):
+            ref = head.split(" ", 1)[1].strip()
+            return (git_dir / ref).read_text(encoding="utf-8").strip()[:7]
+        return head[:7]
+    except OSError:
+        return None
 
 
 class Runtime:
@@ -89,6 +103,9 @@ class Runtime:
             else SerialReader(self.state._config, last_rx_port=self.state.last_rx_port)
         )
         self._serial_task: asyncio.Task[None] | None = None
+        #: A v2 TX on its own USB port, if one is plugged in.
+        self.tx_port: V2TxPort | None = None
+        self._saved_v2_source: dict[str, Any] | None = None
         self.clients: set[WebSocket] = set()
         self._task: asyncio.Task[None] | None = None
         self._wifi_task: asyncio.Task[None] | None = None
@@ -97,6 +114,10 @@ class Runtime:
             auto_scan_s=config.wifi_panel.auto_scan_s,
             store=self.store,
         )
+        # A saved v2 source is the user's choice: restore it on every start.
+        saved_source = self._load_v2_source()
+        if saved_source is not None:
+            self._apply_v2_source(saved_source, persist=False)
 
     async def start(self) -> None:
         if self.reader is not None:
@@ -111,6 +132,63 @@ class Runtime:
             )
         self._task = asyncio.create_task(self._loop(), name="airtrace-loop")
         self._wifi_task = asyncio.create_task(self._wifi_loop(), name="airtrace-wifi")
+
+    # -- v2 source and TX bench ------------------------------------------- #
+
+    def _load_v2_source(self) -> dict[str, Any] | None:
+        try:
+            stored = self.store.get_setting("v2_source")
+        except Exception:  # noqa: BLE001
+            return None
+        return stored if isinstance(stored, dict) and stored.get("mode") else None
+
+    def _apply_v2_source(self, payload: dict[str, Any], *, persist: bool = True) -> dict[str, Any]:
+        mode = str(payload.get("mode", "")).strip().upper()
+        if mode not in ("AP", "ESPNOW"):
+            raise ValueError("Source must be ESPNOW or AP.")
+        bssid = payload.get("bssid")
+        channel = payload.get("channel")
+        # Refuse a bad BSSID or channel before any byte reaches the board.
+        clean_bssid: str | None = None
+        clean_channel: int | None = None
+        if mode == "AP":
+            try:
+                clean_bssid = normalise_mac(str(bssid or ""))
+                clean_channel = int(channel)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    "AP mode needs the router BSSID (twelve hex digits) and its channel."
+                ) from error
+            if not 1 <= clean_channel <= 14:
+                raise ValueError("The router channel must be between 1 and 14.")
+        if self.reader is None:
+            raise ValueError("The source control needs the live hardware, not Demo mode.")
+        snapshot = self.reader.v2_set_source(mode, clean_bssid, clean_channel)
+        self.state.set_measure_mode("router" if mode == "AP" else "link")
+        self.state.v2_source = dict(snapshot)
+        record = {
+            "mode": mode,
+            "bssid": snapshot.get("desired_bssid"),
+            "channel": snapshot.get("desired_channel"),
+        }
+        self._saved_v2_source = record
+        if persist:
+            with suppress(Exception):
+                self.store.set_setting("v2_source", record)
+        return {"source": self.state.v2_source, "measure_mode": self.state.measure_mode}
+
+    def _sync_tx_port(self, ports: list[str]) -> None:
+        """Open the first TX port found, and close it when it disappears."""
+        wanted = ports[0] if ports else None
+        current = self.tx_port.port if self.tx_port is not None else None
+        if wanted == current:
+            return
+        if self.tx_port is not None:
+            self.tx_port.stop()
+            self.tx_port = None
+        if wanted:
+            self.tx_port = V2TxPort(wanted)
+            self.tx_port.start()
 
     async def _handle_rx_activity(self, port: str) -> None:
         self.state.devices.observe_rx_activity(port, time.monotonic())
@@ -149,6 +227,9 @@ class Runtime:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        if self.tx_port is not None:
+            self.tx_port.stop()
+            self.tx_port = None
         self.state._flush_samples(time.monotonic(), force=True)
         self.store.close()
 
@@ -188,6 +269,9 @@ class Runtime:
                 ),
                 name="airtrace-serial",
             )
+            if self._saved_v2_source is not None:
+                with suppress(ValueError):
+                    self._apply_v2_source(self._saved_v2_source, persist=False)
             self.scan_devices()
 
         await self.broadcast()
@@ -304,11 +388,14 @@ class Runtime:
         selected_port = result.get("selected_port")
         if selected_port and self.reader is not None:
             self.reader.set_port(str(selected_port))
+        self._sync_tx_port([str(port) for port in result.get("tx_ports") or []])
         LOG.info("device scan: %s", result.get("message"))
         return result
 
     def payload(self) -> dict[str, Any]:
         now = time.monotonic()
+        if self.reader is not None:
+            self.state.v2_source = self.reader.v2_source_snapshot()
         self.state.set_wifi_summary(self.wifi_networks.summary(self.state.esp_channel()))
         snapshot = self.state.snapshot(now, _utc_iso())
         validate_snapshot(snapshot)
@@ -462,6 +549,76 @@ def create_app(
         if runtime.reader is not None:
             runtime.reader.set_serial_settings(payload.port, payload.baud)
         return {"serial": saved, "devices": runtime.state.devices_snapshot(time.monotonic())}
+
+    # -- v2 source, board scan and TX bench -------------------------------- #
+
+    @app.get("/api/source/v2")
+    def v2_source_view() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {
+                "available": False,
+                "reason": "Demo mode has no serial port. Switch to Real hardware.",
+                "measure_mode": runtime.state.measure_mode,
+            }
+        return {
+            "available": True,
+            "measure_mode": runtime.state.measure_mode,
+            "source": runtime.reader.v2_source_snapshot(),
+        }
+
+    @app.post("/api/source/v2")
+    def v2_source_set(payload: dict[str, Any]) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        try:
+            return runtime._apply_v2_source(payload)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.post("/api/source/v2/scan")
+    def v2_source_scan() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            raise HTTPException(
+                status_code=409, detail="The board scan needs the live hardware."
+            )
+        result = runtime.reader.v2_start_scan()
+        if not result.get("started"):
+            raise HTTPException(status_code=409, detail=str(result.get("reason")))
+        return result
+
+    @app.get("/api/source/v2/scan")
+    def v2_scan_view() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"scanning": False, "rows": [], "networks": 0, "error": None}
+        return runtime.reader.v2_scan_snapshot()
+
+    @app.get("/api/tx/v2")
+    def v2_tx_view() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.tx_port is None:
+            return {
+                "connected": False,
+                "port": None,
+                "reason": (
+                    "No TX board on USB. Plug the transmitter in to tune it; "
+                    "the readout shown in the app comes from the radio only."
+                ),
+            }
+        return runtime.tx_port.snapshot()
+
+    @app.post("/api/tx/v2")
+    def v2_tx_command(payload: dict[str, Any]) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.tx_port is None:
+            raise HTTPException(
+                status_code=409, detail="No TX board on USB, so no command was sent."
+            )
+        try:
+            return runtime.tx_port.send(str(payload.get("command", "")))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     # -- Wi-Fi networks tab ----------------------------------------------- #
 
@@ -1019,7 +1176,20 @@ def create_app(
 
     @app.get("/api/version")
     def version() -> JSONResponse:
-        return JSONResponse({"name": "AirTrace", "schema_version": contracts.WS_SCHEMA_VERSION})
+        runtime = runtime_of(app)
+        return JSONResponse(
+            {
+                "name": "AirTrace",
+                "app_version": contracts.APP_VERSION,
+                "git_commit": _git_commit(),
+                "schema_version": contracts.WS_SCHEMA_VERSION,
+                "source": runtime.source,
+                "firmware": {
+                    "rx": runtime.state.rx_firmware,
+                    "tx": runtime.state.tx_firmware,
+                },
+            }
+        )
 
     @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     def unknown_api_route(path: str) -> JSONResponse:

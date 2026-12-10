@@ -139,6 +139,8 @@ class RouterWindow:
     source: str = "live"
     #: Beacons the receiver counted as lost in this window (v2 ``$SAMPLE`` only).
     lost: int = 0
+    #: ``AP`` or ``ESPNOW`` for a v2 window; empty for a v4 ``R`` line.
+    source_mode: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,14 +338,15 @@ def _v2_sample(fields: list[str]) -> Line | None:
     """``$SAMPLE,<id>,<src>,<ch>,<mac>,<n>,<avg>,<min>,<max>,<lost>,<loss_pct>,
     <quality>,<alive>,<dur_ms>,<uptime_ms>,<status>``
 
-    Only an AP sample becomes a router window: it is one measurement of one
-    router, which is exactly what ``R`` carries. An ESPNOW sample repeats the
-    link packets that already arrive as ``$RX``, so it is ignored.
+    Both sources become a router window: one sample is one measurement of one
+    peer (a router in AP mode, the transmitter in ESPNOW mode), which is what
+    ``R`` carries. In ESPNOW mode ``lost`` counts the sequence gaps that the
+    receiver measured, so the window still gives an honest loss figure.
     """
     if len(fields) != 16:
         raise ValueError("$SAMPLE needs 16 fields")
     source = fields[2].strip().upper()
-    if source != "AP":
+    if source not in ("AP", "ESPNOW"):
         return None
     count = _integer(fields[5], 0, MAX_SEQ)
     if count == 0:
@@ -368,6 +371,7 @@ def _v2_sample(fields: list[str]) -> Line | None:
         link_rssi=link_rssi,
         src_mac=normalise_mac(fields[4]),
         lost=_integer(fields[9], 0, MAX_SEQ),
+        source_mode=source,
     )
 
 

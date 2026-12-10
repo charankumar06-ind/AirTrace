@@ -99,6 +99,43 @@ class SerialReader:
         #: v2.0 boards are silent until asked, so the reader drives them.
         self._v2 = V2Driver()
         self._v2_buffer = bytearray()
+        #: The source the user chose. It survives a reconnect and a board reset,
+        #: and it is sent again as soon as the port opens.
+        self._v2_saved_source: dict[str, object] | None = None
+
+    # -- v2 source control ------------------------------------------------ #
+
+    def v2_set_source(
+        self, mode: str, bssid: str | None = None, channel: int | None = None
+    ) -> dict[str, object]:
+        """Choose the v2 source now and remember it for every reconnect."""
+        snapshot = self._v2.set_source(mode, bssid, channel)
+        self._v2_saved_source = {
+            "mode": snapshot["desired"],
+            "bssid": snapshot["desired_bssid"],
+            "channel": snapshot["desired_channel"],
+        }
+        return snapshot
+
+    def v2_source_snapshot(self) -> dict[str, object]:
+        return self._v2.source_snapshot()
+
+    def v2_start_scan(self) -> dict[str, object]:
+        return self._v2.start_scan()
+
+    def v2_scan_snapshot(self) -> dict[str, object]:
+        return self._v2.scan_snapshot()
+
+    def _restore_v2_source(self) -> None:
+        saved = self._v2_saved_source
+        if not saved or not saved.get("mode"):
+            return
+        with suppress(ValueError):
+            self._v2.set_source(
+                str(saved["mode"]),
+                None if saved.get("bssid") is None else str(saved["bssid"]),
+                None if saved.get("channel") is None else int(saved["channel"]),
+            )
 
     @property
     def active_port(self) -> str | None:
@@ -186,6 +223,8 @@ class SerialReader:
                 self._emit_event("connected", port)
                 self._v2.reset()
                 self._v2_buffer.clear()
+                # The board may have restarted with its flash setting; ask again.
+                self._restore_v2_source()
                 with self._lock:
                     is_manual = self._configured_port is not None
                 if not is_manual:

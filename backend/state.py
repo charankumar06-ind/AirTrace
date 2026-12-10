@@ -83,6 +83,11 @@ class RuntimeState:
         self._started_t: float | None = None
         self._serial_disconnected: bool = False
         self.last_rx_port: str | None = self._load_last_rx_port()
+        #: ``link`` measures the ESP-NOW link; ``router`` measures a router's
+        #: beacons with one board. The mode changes the gates and the labels.
+        self.measure_mode: str = "link"
+        #: The v2 board's source handshake, filled by the API layer.
+        self.v2_source: dict[str, Any] = {}
 
         # v4 protocol: the TX status line, both live adapters and the laptop scan.
         self.tx_monitor: sources.TxMonitor = sources.TxMonitor()
@@ -190,6 +195,13 @@ class RuntimeState:
                 self.devices.observe_error(item, now)
             elif isinstance(item, RouterWindow):
                 # ROUTER mode: one weighted window, never a count=0 window.
+                # A v2 ESPNOW sample counts the gaps the receiver measured
+                # itself, so the loss basis follows the source mode.
+                basis = (
+                    "link sequence numbers measured by the RX"
+                    if item.source_mode == "ESPNOW"
+                    else None
+                )
                 for sample in self.router_source.feed(item, now):
                     self.survey.add(
                         now,
@@ -197,6 +209,7 @@ class RuntimeState:
                         sample.meta.get("tx_mac"),
                         count=int(sample.meta.get("count") or 0),
                         lost=item.lost,
+                        basis=basis,
                     )
             elif isinstance(item, TxStatusLine):
                 self.tx_monitor.feed(item, now)
@@ -261,11 +274,23 @@ class RuntimeState:
                 "Reconnect the receiver and record the spot again."
             )
 
+    def set_measure_mode(self, mode: str) -> None:
+        """Choose link mode (two boards) or router mode (one board)."""
+        clean = str(mode).strip().lower()
+        if clean not in ("link", "router"):
+            raise ValueError("Measurement mode must be link or router.")
+        self.measure_mode = clean
+
     def alive_flags(self, now: float) -> dict[str, bool]:
         """TX and RX liveness from the last 2 s of the v4 line contract."""
         if self.devices.simulated:
             # Demo mode has no serial heartbeat: the built-in simulator is the source.
             return {"tx": True, "rx": True}
+        if self.measure_mode == "router":
+            # Router mode has one board. A fresh window is the only heartbeat.
+            window = self.router_source.last_window
+            fresh = window is not None and (now - window) <= points.ALIVE_WINDOW_S
+            return {"tx": bool(fresh), "rx": bool(fresh)}
         rx_alive = self.devices.rx is not None and self.devices.is_streaming(now)
         tx_alive = self.tx_monitor.heard(now, points.ALIVE_WINDOW_S)
         if not tx_alive and self.router_source.last_window is not None:
@@ -277,6 +302,8 @@ class RuntimeState:
     def sources_snapshot(self, now: float) -> dict[str, Any]:
         """Health of every v4 source, plus the RX configuration and the handshake."""
         return {
+            "measure_mode": self.measure_mode,
+            "v2": dict(self.v2_source),
             "router": self.router_source.health(now),
             "link": self.link_source.health(now),
             "laptop": self.laptop_source.health(now),
@@ -392,6 +419,15 @@ class RuntimeState:
 
     def can_record(self, now: float) -> str | None:
         """The first reason recording is impossible, or ``None``."""
+        if self.measure_mode == "router":
+            # Only the RX is needed: it counts the router's beacons.
+            if self.devices.rx is None:
+                return self.devices.port_error or "RX not found — connect the receiver board"
+            if not self.devices.is_streaming(now):
+                return "RX not streaming — no lines in the last 2 s"
+            if self.survey.room is None:
+                return "Draw the room outline first (step 2)."
+            return None
         gate = self.devices.gate_reason(now)
         if gate is not None:
             return gate
@@ -426,6 +462,24 @@ class RuntimeState:
         if reason is not None:
             raise ValueError(reason)
         selected = self.devices.selected_source()
+        if self.measure_mode == "router":
+            # No P stream in router mode: the beacons arrive as windows.
+            return self.survey.start_recording(
+                now,
+                x,
+                y,
+                seconds=seconds,
+                rx_height_m=rx_height_m,
+                expected=0,
+                received=0,
+                src_mac=None,
+                point_id=point_id,
+                channel=channel,
+                bssid=bssid,
+                source_type="router_beacon",
+                target_samples=target_samples,
+                timeout_s=timeout_s,
+            )
         assert selected is not None
         snap = selected.tracker.snapshot(now)
         return self.survey.start_recording(
@@ -464,6 +518,18 @@ class RuntimeState:
                 "NO DATA",
                 self.devices.port_error or "RX disconnected — check the USB cable and port",
             )
+        if self.measure_mode == "router":
+            window = self.router_source.last_window
+            if window is None:
+                return "NO DATA", "No router window yet — check the source and the receiver"
+            age = now - window
+            if age * 1000.0 > NO_DATA_AFTER_MS:
+                return (
+                    "NO DATA",
+                    f"No router window for {age:.1f} s — check the receiver and the router",
+                )
+            rate = self.router_source.window_rate(now)
+            return "OK", f"Router windows at {rate:.1f}/s, last {age:.1f} s ago"
         selected = self.devices.selected_source()
         if selected is None:
             return "NO DATA", "No P line for the selected transmitter in the last 2 s"
@@ -512,10 +578,26 @@ class RuntimeState:
         age_ms = self.link_age_ms(now)
         stale = status == "NO DATA"
 
-        if stale or selected is None:
+        router_mode = self.measure_mode == "router"
+        if stale or (selected is None and not router_mode):
             rssi_val = None
             pps_val = None
             loss_val = None
+            med_2s, std_2s = None, None
+            med_10s, std_10s = None, None
+            min_10s, max_10s = None, None
+            received_pkts = None
+        elif selected is None:
+            # Router mode: the receiver's own windows are the live readout.
+            windows = self.router_source.windows
+            last = windows[-1] if windows else None
+            rssi_val = (
+                int(round(float(last["mean_dbm"])))
+                if last is not None and int(last.get("count") or 0) > 0
+                else None
+            )
+            pps_val = self.router_source.window_rate(now)
+            loss_val = None  # only the recording knows the beacons it lost
             med_2s, std_2s = None, None
             med_10s, std_10s = None, None
             min_10s, max_10s = None, None

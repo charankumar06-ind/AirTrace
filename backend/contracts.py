@@ -41,6 +41,9 @@ def signal_pct(dbm: float) -> int:
 
 WS_SCHEMA_VERSION = 8
 
+#: Shown in the About box and by ``/api/version``.
+APP_VERSION = "9.2.0"
+
 WS_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "schema_version",
     "ts",
@@ -77,6 +80,9 @@ REST_ENDPOINTS: tuple[str, ...] = (
     "/api/devices/scan",
     "/api/devices/select",
     "/api/devices/serial",
+    "/api/source/v2",
+    "/api/source/v2/scan",
+    "/api/tx/v2",
     "/api/wifi/networks",
     "/api/wifi/scan",
     "/api/wifi/mine",
