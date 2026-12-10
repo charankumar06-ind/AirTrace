@@ -170,6 +170,49 @@
 
       <!-- Step 1 -->
       <section class="step" data-step="1">
+        <div class="card source-card" id="source-card">
+          <div class="card-title">Signal source</div>
+          <div class="choice-row" id="source-choice">
+            <button class="choice is-active" data-source-mode="ESPNOW">Link · two boards</button>
+            <button class="choice" data-source-mode="AP">Router · one board</button>
+          </div>
+          <p class="muted small" id="source-explain">Two boards: the TX sends ESP-NOW packets and the RX measures them. Keep the TX fixed and move the RX.</p>
+          <div id="source-ap-fields" hidden>
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Router BSSID</span>
+                <input class="input" id="source-bssid" type="text" placeholder="aa:bb:cc:dd:ee:ff" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="field-label">Channel</span>
+                <input class="input" id="source-channel" type="number" min="1" max="14" step="1" inputmode="numeric">
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Favourite</span>
+                <select class="input" id="source-favourite"></select>
+              </label>
+              <div class="field">
+                <span class="field-label">Save this router</span>
+                <button class="btn btn-ghost" id="source-save-fav" type="button">Save as favourite</button>
+              </div>
+            </div>
+          </div>
+          <div class="button-row">
+            <button class="btn btn-primary" id="source-apply">Use this source</button>
+            <button class="btn btn-ghost" id="source-scan">Scan Wi-Fi</button>
+          </div>
+          <p class="status-line" id="source-status"></p>
+          <div id="source-scan-wrap" hidden>
+            <p class="muted small" id="source-scan-note"></p>
+            <ul class="source-net-list" id="source-net-list"></ul>
+            <p class="muted small" id="source-ghz-note" hidden></p>
+          </div>
+          <p class="muted small" id="source-measure-mode"></p>
+          <p class="hint">The receiver saves the source in flash. AirTrace sends it again after every reconnect.</p>
+        </div>
+
         <div class="live-readout">
           <div>
             <span class="readout-label">Live RSSI</span>
@@ -196,6 +239,31 @@
           <div class="card-title">Receiver</div>
           <p class="muted" id="receiver-line">No receiver found yet.</p>
           <p class="muted small" id="receiver-extra"></p>
+        </div>
+
+        <div class="card" id="v2-tx-card">
+          <div class="card-title">Transmitter on USB (optional)</div>
+          <p class="muted small" id="v2-tx-line">No TX board on USB. What you see comes from the radio only.</p>
+          <dl class="map-stats-grid" id="v2-tx-stats" hidden>
+            <div><dt>Sent</dt><dd id="v2-tx-sent">—</dd></div>
+            <div><dt>Failed</dt><dd id="v2-tx-failed">—</dd></div>
+            <div><dt>Seq</dt><dd id="v2-tx-seq">—</dd></div>
+            <div><dt>Last reply</dt><dd id="v2-tx-ack">—</dd></div>
+          </dl>
+          <div class="grid-3">
+            <label class="field"><span class="field-label">CH</span><input class="input" id="tx-ch" type="number" min="1" max="14" step="1"></label>
+            <label class="field"><span class="field-label">RATE (ms)</span><input class="input" id="tx-rate" type="number" min="20" max="2000" step="10" placeholder="20"></label>
+            <label class="field"><span class="field-label">PWR (dBm)</span><input class="input" id="tx-pwr" type="number" min="2" max="20" step="1"></label>
+          </div>
+          <div class="button-row">
+            <button class="btn btn-ghost" id="tx-ch-send" type="button">Set CH</button>
+            <button class="btn btn-ghost" id="tx-rate-send" type="button">Set RATE</button>
+            <button class="btn btn-ghost" id="tx-pwr-send" type="button">Set PWR</button>
+            <button class="btn btn-ghost" id="tx-pause" type="button">Pause</button>
+            <button class="btn btn-ghost" id="tx-resume" type="button">Resume</button>
+          </div>
+          <p class="status-line" id="v2-tx-status"></p>
+          <p class="hint">Set RATE 20 once for 50 packets per second. The transmitter keeps this setting until it is changed.</p>
         </div>
 
         <div class="card" id="hardware-check-card">

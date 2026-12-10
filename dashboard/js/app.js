@@ -3,6 +3,7 @@
 import { createMap } from "./map.js";
 import { createMap3D } from "./map3d.js";
 import { initWifi, refreshWifi, showWifi } from "./wifi.js";
+import { initSource, sourceMeasureMode } from "./source.js";
 import * as C from "./contracts.js";
 
 const $ = (id) => document.getElementById(id);
@@ -231,9 +232,10 @@ function currentStepDone(step) {
   const points = state.points.length;
   const rxFound = Boolean(snap?.devices?.rx?.found) || snap?.source === "simulated";
   const txHeard = Boolean(snap?.devices?.selected_tx);
+  const router = sourceMeasureMode() === "router";
   switch (step) {
     case 1:
-      return rxFound && txHeard;
+      return rxFound && (router || txHeard);
     case 2:
       return roomDone;
     case 3:
@@ -256,14 +258,36 @@ function renderStepper() {
   });
 }
 
+// Router mode needs one board, so every label must stop asking for a TX.
+function applyModeLabels() {
+  const router = sourceMeasureMode() === "router";
+  STEP_META[3].title = router ? "Router position" : "Transmitter";
+  STEP_META[3].sub = router
+    ? "Click where the router sits. It stays fixed for the whole survey."
+    : "Place the fixed transmitter on the plan.";
+  STEP_META[4].sub = router
+    ? "Carry the RX board to each spot, click it on the map, then Record."
+    : "Click each measuring spot, then record it.";
+  const instruction = document.querySelector('[data-step="4"] .instruction');
+  if (instruction) {
+    instruction.textContent = router
+      ? "Stand where you will measure with the RX board, click that spot, then Record."
+      : "Stand where you will measure, click that spot on the map, then Record.";
+  }
+  const helper = document.querySelector("#placement-helper .muted.small");
+  if (helper) helper.textContent = router ? "Fixed router placement" : "Fixed board placement";
+}
+
 function showStep(step) {
   state.step = step;
   document.querySelectorAll(".step").forEach((section) => {
     section.hidden = Number(section.dataset.step) !== step;
   });
+  applyModeLabels();
   $("panel-kicker").textContent = `Step ${step}`;
   $("panel-title").textContent = STEP_META[step].title;
   $("panel-sub").textContent = STEP_META[step].sub;
+  window.dispatchEvent(new CustomEvent("airtrace:step", { detail: step }));
   renderStepper();
   renderPanelFoot();
 
@@ -2032,6 +2056,12 @@ function hideSplash() {
 
 async function boot() {
   initWifi({ api, toast });
+  initSource();
+  window.addEventListener("airtrace:source", () => {
+    applyModeLabels();
+    if (state.step) showStep(state.step);
+    renderStepper();
+  });
   try {
     const [config, roomPayload, pointsPayload] = await Promise.all([
       api("/api/config"),

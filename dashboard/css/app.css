@@ -985,3 +985,39 @@ select.input { padding-right: 6px; }
 }
 .survey-list li.is-active { border-color: var(--accent); }
 .survey-list .survey-meta { color: var(--muted); }
+
+/* v2 source card: board scan list and compact TX command row */
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.source-net-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 190px;
+  overflow: auto;
+}
+.source-net-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.source-net-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.source-net-pick { max-width: 62%; }
+@media (max-width: 860px) {
+  .grid-3 { grid-template-columns: 1fr; }
+  .source-net-list li { flex-direction: column; align-items: stretch; }
+  .source-net-pick { max-width: 100%; }
+}
