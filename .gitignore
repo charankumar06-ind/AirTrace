@@ -15,6 +15,8 @@ models/supplied/**/*.pkl
 data/raw/*
 data/streams/*
 data/sessions/*
+# Daily backups are copies of the database; keep them on disk, not in git
+data/backups/*
 !data/raw/.gitkeep
 !data/streams/.gitkeep
 !data/sessions/.gitkeep
