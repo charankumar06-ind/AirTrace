@@ -8,7 +8,7 @@ You stand where you want to measure, click that place on the room plan, and reco
 
 The app has **two tabs** — `Map` and `Wi-Fi networks` — and the Map tab is one guided workflow:
 
-1. **Connect** — `Scan devices` finds the RX board on USB serial (`Receiver found on COM4 · channel 6 · fw 1.0.0`). If more than one transmitter is heard you pick which one; with one it is chosen for you. Live RSSI and packets/s are shown big. This step is done when the receiver is found and the transmitter is heard.
+1. **Connect** — `Scan devices` finds the RX board on USB serial (`Receiver found on COM4 · channel 6 · fw 1.0.0`). If more than one transmitter is heard you pick which one; with one it is chosen for you. Live RSSI and packets/s are shown big. This step is done when the receiver is found and the transmitter is heard. The **Signal source** card at the top of this step chooses what the receiver measures (see below), and the optional **Transmitter on USB** card sends bench commands to a TX on USB.
 2. **Room** — `Rectangle` (type width × depth) or `Trace a sketch` (upload a photo/scan, click two points and type their real distance, then click the outline and add obstacles). `More ways…` holds the L/U/T presets. Room quality is a plain-text note, for example `scale from one 3.20 m reference, ±2 %`.
 3. **Transmitter** — click the map where the transmitter sits (or type x, y). Keep it fixed for the whole survey.
 4. **Survey** — stand where you will measure, click that spot on the map, then press **Record 30 s**. Quick (15 s) and Careful (60 s) are in Advanced. The first 2 s are discarded. A point is refused if it has fewer than 20 samples or more than 15 % loss; it is kept with a warning if the reading is unstable. Re-recording an existing point shows `previous −52 dBm → new −55 dBm (Δ 3 dB)` and warns above 5 dB. Moving a recorded point is not possible — delete and record again, so a stored value always matches its place.
@@ -66,6 +66,30 @@ sudo usermod -aG dialout "$USER"
 
 `python tasks.py test`, `python tasks.py lint`, `python tasks.py run` and `python tasks.py run-sim` do the same things.
 
+On Windows, double-click **`run.bat`**. On the Pi, run **`./run.sh`**. Both make `.venv` on the first run, install the packages and start the live app. `run.sh --simulate` starts the simulator.
+
+## Choose what the receiver measures
+
+The **Signal source** card is the first card of step 1. It writes the source to the RX, which keeps it in flash, and AirTrace sends it again after every reconnect.
+
+| Choice | What the RX does | Loss comes from |
+|---|---|---|
+| `Link · two boards` | Measures the ESP-NOW packets of your TX. | The sequence numbers of the link. |
+| `Router · one board` | Measures the beacons of one Wi-Fi router. Type the BSSID and the channel, or pick a row from `Scan Wi-Fi`. | The RX's own beacon count. |
+
+* `Scan Wi-Fi` asks the **board** for the networks it hears, not the computer. Tap a row to fill the BSSID and channel.
+* `Save as favourite` keeps routers in the browser, so the next demo is two clicks.
+* In router mode the transmitter steps are not used: step 3 and 4 are relabelled and the TX is not required.
+* `CH` is refused by the board while it measures a router, because the channel must follow the router.
+
+The **Transmitter on USB** card sends `CH 1-14`, `RATE 20-2000` (ms), `PWR 2-20` (dBm), `PAUSE` and `RESUME` to a TX on USB. It is a bench tool only; the survey never needs it.
+
+## Backup and restore
+
+`Export backup` in Settings writes one zip: the database, a manifest with the version, schema and row counts, and the floor-plan sketches. **Restore** reads the zip first and shows what it holds. Nothing is written until you confirm. The app also writes one automatic backup per day to `data/backups` and keeps the newest seven.
+
+`About` (bottom of the page) shows the app version, the git commit, the data schema and the firmware versions it has heard. `P` (or the `Present` button) hides the panels for a clean projector view; `Escape` returns.
+
 ## Data model and endpoints
 
 SQLite `data/airtrace.db`:
@@ -74,7 +98,7 @@ SQLite `data/airtrace.db`:
 * `settings` — the room plan (`room_v6`), transmitter (`tx_v6`), thresholds, survey settings and the one-shot migration flag.
 * The old v5 tables (`cell_measurements`, `cell_layout`) are **kept, never deleted, and no longer read or written**. On first start each saved cell becomes a point at its centre, marked `migrated = 1` (a `data/airtrace.db.bak` copy should be made before upgrading, and the app makes none for you).
 
-REST (all bodies Pydantic-validated): `GET/PUT /api/room`, `POST /api/room/preset`, `POST /api/room/sketch`, `GET /api/room/sketch/{id}`, `PUT /api/tx`, `GET /api/points`, `POST /api/points/record`, `POST /api/points/cancel`, `PATCH|DELETE /api/points/{id}`, `POST /api/points/clear`, `GET /api/points/suggest`, `GET /api/heatmap?res=`, `GET /api/analysis`, `GET /api/export/png`, `GET /api/export/csv`, `POST /api/settings`, `POST /api/settings/thresholds/reset`, plus the device, Wi-Fi, simulator and version routes. The dashboard reads one WebSocket (`/ws`, 10 Hz, schema 7).
+REST (all bodies Pydantic-validated): `GET/PUT /api/room`, `POST /api/room/preset`, `POST /api/room/sketch`, `GET /api/room/sketch/{id}`, `PUT /api/tx`, `GET /api/points`, `POST /api/points/record`, `POST /api/points/cancel`, `PATCH|DELETE /api/points/{id}`, `POST /api/points/clear`, `GET /api/points/suggest`, `GET /api/heatmap?res=`, `GET /api/analysis`, `GET /api/export/png`, `GET /api/export/csv`, `POST /api/settings`, `POST /api/settings/thresholds/reset`, `GET/POST /api/source/v2`, `GET/POST /api/source/v2/scan`, `GET/POST /api/tx/v2`, `GET /api/backup/export`, `GET /api/backup/list`, `POST /api/backup/restore`, plus the device, Wi-Fi, simulator and version routes. The dashboard reads one WebSocket (`/ws`, 10 Hz, schema 8).
 
 CSV columns: `id, x_m, y_m, median_dbm, std_db, samples, loss_pct, rx_height_m, tx_mac, timestamp`, preceded by comment lines with the room size, transmitter position and room quality note. The PNG is rendered from the data (not a screenshot) and carries the room outline, heatmap, points with values, transmitter, legend with units, scale bar, date, room size, point count, model, RX height, thresholds and quality note.
 
@@ -127,6 +151,22 @@ A passive scan of what the computer sees (it never connects, injects frames or c
 | **Results say "Need at least 8 points"** | Model comparison and coverage percentages start at 8 points (`spatial.min_points_for_model`). |
 | **A recording is refused** | Too few samples or too much loss — the panel states which and the limit. Stand still, keep the antenna orientation, record again. |
 | **Windows Wi-Fi scan empty** | Turn on Settings → Privacy & security → Location and allow desktop apps, then rescan. |
+| **`Use this source` does nothing** | The status line under the card names the reason. The BSSID must be six hex pairs (`aa:bb:cc:dd:ee:ff`) and the channel 1-14. |
+| **`Scan Wi-Fi` stays empty** | The board heard no network. Move nearer the router, or type the BSSID and channel by hand. |
+| **Board answers `$ERR` to `CH`** | The receiver measures a router, so its channel follows that router. Set the source back to `Link · two boards` first. |
+| **TX command refused** | The TX is not on USB, or the value is outside `CH 1-14`, `RATE 20-2000` ms, `PWR 2-20` dBm. |
+| **Restore refused** | The zip has no `manifest.json` or `airtrace.db`, or its data schema is newer than this app. Nothing was changed. |
+
+## Demo day checklist
+
+1. Start the app: `run.bat` (Windows) or `./run.sh` (Pi). Open `http://127.0.0.1:8000`.
+2. Plug in the RX. `Scan devices`. Check the RX firmware in the readout.
+3. Power the TX. Wait for `TX heard` and a live RSSI. If not, see Troubleshooting.
+4. Set the **Signal source** for this room. For a router demo, type the BSSID and channel, or `Scan Wi-Fi`.
+5. Draw the room and place the transmitter (not used in router mode).
+6. Record one test point and look at the result. Delete it before the demo if you want a clean map.
+7. Press `P` for presentation mode. `Escape` returns.
+8. `Export backup` at the end of the day. One zip holds everything.
 
 ## Tests and honesty note
 
