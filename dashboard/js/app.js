@@ -61,6 +61,12 @@ function dbm(value, digits = 0) {
   return `${Number(value).toFixed(digits)}`;
 }
 
+// The one percentage shown everywhere: clamp(2 x (dBm + 100), 0, 100).
+function signalPct(value) {
+  if (value === null || value === undefined) return "—";
+  return Math.max(0, Math.min(100, Math.round(2 * (Number(value) + 100))));
+}
+
 function setStatus(el, text, kind = "") {
   if (!el) return;
   el.textContent = text;
@@ -434,6 +440,14 @@ function updateChrome(snap) {
   const wifiSNR = snap.devices?.wifi?.signal_dbm ?? null;
   $("live-rssi").textContent = (snap.link?.rssi ?? wifiSNR) === null || (snap.link?.rssi ?? wifiSNR) === undefined ? "—" : `${snap.link?.rssi ?? wifiSNR} dBm`;
   $("live-pps").textContent = snap.link?.pps === null || snap.link?.pps === undefined ? "—" : Number(snap.link.pps).toFixed(1);
+  const present = $("present-live");
+  if (present) {
+    const live = snap.link?.rssi;
+    present.textContent =
+      live === null || live === undefined
+        ? "No live reading"
+        : `${live} dBm · about ${signalPct(live)} %`;
+  }
 
   // Show "no wifi signal found" if neither ESP-NOW nor WiFi data available
   const noWifiEl = $("no-wifi-signal");
@@ -978,7 +992,7 @@ function renderPoints() {
         <div class="point-main">
           <span class="point-id">#${point.id}</span>
           <span class="point-pos">${point.x.toFixed(1)}, ${point.y.toFixed(1)} m</span>
-          <span class="point-dbm">${dbm(point.median_dbm, 0)} dBm</span>
+          <span class="point-dbm">${dbm(point.median_dbm, 0)} dBm · about ${signalPct(point.median_dbm)} %</span>
           <span class="quality quality-${point.quality}">${point.quality}</span>
         </div>
         <div class="point-meta muted small" title="${escapeHtml(pointMetaTitle(point))}">
@@ -1904,6 +1918,83 @@ document.querySelectorAll("[data-close]").forEach((button) => {
 });
 $("diag-toggle").addEventListener("click", () => toggleDrawer("diag-drawer"));
 $("settings-toggle").addEventListener("click", () => toggleDrawer("settings-drawer"));
+
+async function showAbout() {
+  toggleDrawer("about-drawer");
+  $("about-toggle").setAttribute("aria-expanded", String(!$("about-drawer").hidden));
+  if ($("about-drawer").hidden) return;
+  try {
+    const info = await api("/api/version");
+    $("about-version").textContent = info.app_version || "—";
+    $("about-commit").textContent = info.git_commit || "not a git checkout";
+    $("about-schema").textContent = info.schema_version ?? "—";
+    $("about-rx-fw").textContent = info.firmware?.rx ?? "not heard yet";
+    $("about-tx-fw").textContent = info.firmware?.tx ?? "not heard yet";
+    $("about-source").textContent = info.source === "simulated" ? "Demo (simulated)" : "Real hardware";
+  } catch (error) {
+    $("about-commit").textContent = error.message;
+  }
+}
+$("about-toggle").addEventListener("click", showAbout);
+
+// Backup is one zip; restore shows the summary first and asks before writing.
+$("backup-export").addEventListener("click", () => download("/api/backup/export"));
+$("backup-pick").addEventListener("click", () => $("backup-file").click());
+$("backup-file").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  const status = $("backup-status");
+  setStatus(status, "Checking the backup…");
+  try {
+    const raw = await file.arrayBuffer();
+    const preview = await fetch("/api/backup/restore", { method: "POST", body: raw }).then(
+      async (response) => {
+        if (!response.ok) throw new Error((await response.json()).detail);
+        return response.json();
+      },
+    );
+    const points = preview.incoming?.survey_points ?? 0;
+    const ok = confirm(
+      `Restore ${file.name}?\n\nThe backup holds ${points} points. The current project will be replaced.`,
+    );
+    if (!ok) {
+      setStatus(status, "Restore cancelled. Nothing was changed.");
+      return;
+    }
+    const done = await fetch("/api/backup/restore?confirm=true", { method: "POST", body: raw }).then(
+      async (response) => {
+        if (!response.ok) throw new Error((await response.json()).detail);
+        return response.json();
+      },
+    );
+    setStatus(status, done.message || "Project restored.", "ok");
+    setTimeout(() => location.reload(), 1200);
+  } catch (error) {
+    setStatus(status, error.message, "error");
+  }
+});
+
+// Presentation mode: full-screen map with the legend and the live value.
+function setPresentation(on) {
+  document.body.classList.toggle("presenting", on);
+  $("present-toggle").setAttribute("aria-pressed", String(on));
+  $("present-live").hidden = !on;
+  if (on) {
+    map.resize();
+    map.draw();
+  }
+}
+$("present-toggle").addEventListener("click", () => {
+  setPresentation(!document.body.classList.contains("presenting"));
+});
+document.addEventListener("keydown", (event) => {
+  const typing = event.target.closest?.("input, textarea, select");
+  if (!typing && (event.key === "p" || event.key === "P")) {
+    setPresentation(!document.body.classList.contains("presenting"));
+  }
+  if (event.key === "Escape") setPresentation(false);
+});
 
 $("tab-map").addEventListener("click", () => setView("map"));
 $("tab-wifi").addEventListener("click", () => setView("wifi"));

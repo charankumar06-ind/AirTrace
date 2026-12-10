@@ -636,7 +636,7 @@ export function createMap3D(canvas, handlers = {}) {
     }
     if (best) {
       const p = best.item.pt;
-      tip.innerHTML = `<strong>${p.median_dbm.toFixed(1)} dBm</strong> measured<br>${p.x.toFixed(2)} m, ${p.y.toFixed(2)} m · ${p.samples} samples`;
+      tip.innerHTML = `<strong>${p.median_dbm.toFixed(1)} dBm</strong> · about ${Math.max(0, Math.min(100, Math.round(2 * (p.median_dbm + 100))))} % measured<br>${p.x.toFixed(2)} m, ${p.y.toFixed(2)} m · ${p.samples} samples`;
       tip.hidden = false;
       tip.style.left = `${sx}px`;
       tip.style.top = `${sy}px`;

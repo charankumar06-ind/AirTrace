@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend import contracts, export_v6, shapes, sketch, wifi_networks
+from backend import backup, contracts, export_v6, shapes, sketch, wifi_networks
 from backend import devices as serial_devices
 from backend import heatmap as heatmap_mod
 from backend import plan as plan_mod
@@ -132,6 +132,7 @@ class Runtime:
             )
         self._task = asyncio.create_task(self._loop(), name="airtrace-loop")
         self._wifi_task = asyncio.create_task(self._wifi_loop(), name="airtrace-wifi")
+        self._backup_task = asyncio.create_task(self._backup_loop(), name="airtrace-backup")
 
     # -- v2 source and TX bench ------------------------------------------- #
 
@@ -222,6 +223,12 @@ class Runtime:
             with suppress(asyncio.CancelledError):
                 await self._wifi_task
             self._wifi_task = None
+        backup_task = getattr(self, "_backup_task", None)
+        if backup_task is not None:
+            backup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await backup_task
+            self._backup_task = None
         if self._task is not None:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
@@ -276,6 +283,16 @@ class Runtime:
 
         await self.broadcast()
         return {"source": self.source, "devices": self.state.devices_snapshot(time.monotonic())}
+
+    async def _backup_loop(self) -> None:
+        """One automatic backup per day, keeping the newest seven."""
+        await asyncio.sleep(20)
+        while True:
+            try:
+                await asyncio.to_thread(backup.write_daily_backup, self.store)
+            except Exception:  # noqa: BLE001 - a failed backup must not stop the app
+                LOG.exception("daily backup failed; the app keeps running")
+            await asyncio.sleep(3600.0)
 
     async def _wifi_loop(self) -> None:
         await asyncio.sleep(0.5)
@@ -1115,6 +1132,45 @@ def create_app(
     def models_index(survey_id: int | None = None) -> dict[str, Any]:
         runtime = runtime_of(app)
         return {"models": runtime.store.list_models(survey_id)}
+
+    # -- backup and restore ------------------------------------------------ #
+
+    @app.get("/api/backup/export")
+    def backup_export() -> Response:
+        runtime = runtime_of(app)
+        try:
+            data = backup.export_zip(runtime.store)
+        except Exception as error:  # noqa: BLE001
+            LOG.exception("backup export failed")
+            raise HTTPException(status_code=500, detail=f"Backup failed: {error}") from error
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="airtrace_backup_{stamp}.zip"'
+            },
+        )
+
+    @app.get("/api/backup/list")
+    def backup_list() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return {"backups": backup.list_backups(runtime.store)}
+
+    @app.post("/api/backup/restore")
+    async def backup_restore(request: Request, confirm: bool = False) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        raw = await request.body()
+        if not raw:
+            raise HTTPException(status_code=422, detail="No backup file was uploaded.")
+        try:
+            result = backup.restore_zip(runtime.store, raw, confirm=confirm)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if result.get("confirmed"):
+            runtime.state.survey.reload_all()
+            await runtime.broadcast()
+        return result
 
     # -- settings ---------------------------------------------------------- #
 

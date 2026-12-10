@@ -700,6 +700,21 @@ class SurveyV6:
         self.last_result = None
         return self.recorder.progress(now)
 
+    def reload_all(self) -> None:
+        """Re-read the project after a restore: room, TX, RX and points."""
+        self.recorder = None
+        self.room = self._load_room()
+        tx = self._load_tx()
+        self.tx_x, self.tx_y, self.tx_estimated_m, self.tx_placed = tx
+        rx = self._load_rx()
+        self.rx_x, self.rx_y, self.rx_placed = rx
+        self._heat = None
+        self._analysis = None
+        self._suggest = None
+        self._model_key = None
+        self._ensure_active_survey()
+        self.reload_points(migrate=False)
+
     def add(
         self,
         now: float,

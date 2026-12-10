@@ -199,6 +199,9 @@ CREATE INDEX IF NOT EXISTS idx_measurements_survey ON measurements(survey_id, ts
 CREATE INDEX IF NOT EXISTS idx_measurements_spot ON measurements(spot_id);
 """
 
+# Tables a backup reports. The v6 points live in ``survey_points``.
+COUNTED_TABLES = ("survey_points", "surveys", "settings", "shape_sketches")
+
 
 class Store:
     """Thread-safe SQLite wrapper; every method is safe to call from any thread."""
@@ -856,6 +859,46 @@ class Store:
                 "SELECT * FROM shape_sketches WHERE id = ?", (sketch_id,)
             ).fetchone()
         return None if row is None else dict(row)
+
+    # -- backup and restore ------------------------------------------------ #
+
+    def backup_to(self, path: Path | str) -> None:
+        """Write a consistent copy of the live database to ``path``."""
+        with self._lock:
+            target = sqlite3.connect(str(path))
+            try:
+                self._connection.backup(target)
+            finally:
+                target.close()
+
+    def restore_from(self, path: Path | str) -> None:
+        """Replace every row with the rows of the database at ``path``."""
+        with self._lock:
+            source = sqlite3.connect(str(path))
+            try:
+                source.backup(self._connection)
+                self._connection.commit()
+            finally:
+                source.close()
+
+    def settings_dump(self) -> dict[str, Any]:
+        with self._lock:
+            rows = self._connection.execute("SELECT key, value FROM settings").fetchall()
+        return {
+            row[0]: json.loads(row[1]) if row[1] else None
+            for row in rows
+        }
+
+    def table_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with self._lock:
+            for table in COUNTED_TABLES:
+                try:
+                    row = self._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                except sqlite3.DatabaseError:
+                    continue
+                counts[table] = int(row[0]) if row else 0
+        return counts
 
     def close(self) -> None:
         with self._lock:

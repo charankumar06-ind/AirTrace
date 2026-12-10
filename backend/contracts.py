@@ -117,6 +117,9 @@ REST_ENDPOINTS: tuple[str, ...] = (
     "/api/surveys",
     "/api/surveys/{survey_id}",
     "/api/models",
+    "/api/backup/export",
+    "/api/backup/list",
+    "/api/backup/restore",
     "/api/version",
 )
 

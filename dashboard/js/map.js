@@ -11,6 +11,10 @@ const CMAP = [
 export const SCALE_MIN = -90;
 export const SCALE_MAX = -35;
 
+function pct(value) {
+  return Math.max(0, Math.min(100, Math.round(2 * (Number(value) + 100))));
+}
+
 // Read CSS variables once (light/dark defaults)
 const STYLES = getComputedStyle(document.documentElement);
 const DK = STYLES.getPropertyValue("--ink").trim();
@@ -731,7 +735,7 @@ export function createMap(canvas, handlers = {}) {
     const point = nearestPoint(world);
     let html = "";
     if (point) {
-      html = `<strong>${point.median_dbm.toFixed(1)} dBm</strong> measured<br>${point.x.toFixed(2)} m, ${point.y.toFixed(2)} m · std ${point.std_db.toFixed(1)} dB · ${point.samples} samples`;
+      html = `<strong>${point.median_dbm.toFixed(1)} dBm</strong> · about ${pct(point.median_dbm)} % measured<br>${point.x.toFixed(2)} m, ${point.y.toFixed(2)} m · std ${point.std_db.toFixed(1)} dB · ${point.samples} samples`;
     } else {
       const sample = sampleHeat(world);
       if (!sample) {

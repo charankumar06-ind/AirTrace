@@ -1021,3 +1021,85 @@ select.input { padding-right: 6px; }
   .source-net-list li { flex-direction: column; align-items: stretch; }
   .source-net-pick { max-width: 100%; }
 }
+
+/* dBm / % legend: five fixed bands above the gradient */
+.legend-bands {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.legend-bands .band {
+  flex: 1;
+  padding: 2px 4px;
+  border-radius: 5px;
+  background: var(--elev, var(--card));
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.legend-bands .band-poor { border-left: 3px solid #7c3aed; }
+.legend-bands .band-weak { border-left: 3px solid #2563eb; }
+.legend-bands .band-fair { border-left: 3px solid #0ea5e9; }
+.legend-bands .band-good { border-left: 3px solid #22c55e; }
+.legend-bands .band-excellent { border-left: 3px solid #facc15; }
+.legend-pct { margin-top: 1px; }
+
+/* Presentation mode: the map, the legend and the live value only */
+.present-live {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 5;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--card) 90%, transparent);
+  backdrop-filter: blur(6px);
+  font-weight: 700;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+body.presenting .topbar,
+body.presenting .stepper,
+body.presenting .panel,
+body.presenting .statusbar {
+  display: none;
+}
+body.presenting .layout {
+  display: block;
+  padding: 12px;
+}
+body.presenting .map-column {
+  height: calc(100vh - 24px);
+}
+body.presenting .map-wrap {
+  height: calc(100% - 74px);
+}
+
+/* The legend stacks its five bands above one row of gradient and ticks */
+.map-legend {
+  display: grid;
+  grid-template-columns: 160px auto auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 3px;
+}
+.map-legend .legend-bands { grid-column: 1 / -1; }
+.map-legend .legend-gradient { grid-column: 1; }
+.map-legend .legend-ticks { white-space: nowrap; }
+.map-legend .legend-note { margin-left: 0; justify-self: end; }
+
+/* Keep presentation inside the viewport: the body grid must not size to content */
+body.presenting {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-x: hidden;
+}
+body.presenting .layout {
+  width: 100%;
+  min-width: 0;
+}

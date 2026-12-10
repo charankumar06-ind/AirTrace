@@ -102,6 +102,7 @@
           <button class="icon-btn" id="map-zoom-out" title="Zoom out">−</button>
           <button class="icon-btn" id="map-zoom-in" title="Zoom in">+</button>
           <button class="icon-btn" id="map-reset" title="Reset the view">Reset view</button>
+          <button class="icon-btn" id="present-toggle" title="Presentation mode (key P)" aria-pressed="false">Present</button>
         </div>
         <div class="map-badge" id="sim-badge" hidden>SIMULATED</div>
       </div>
@@ -136,6 +137,8 @@
         <p>Open step 2 and choose a rectangle or trace a sketch. The map is where you place the transmitter and click each measuring spot.</p>
       </div>
 
+      <div class="present-live" id="present-live" hidden></div>
+
       <div class="hover-tip" id="hover-tip" hidden></div>
 
       <div class="map-countdown" id="map-countdown" hidden>
@@ -147,11 +150,21 @@
     </div>
     <div class="map-footer">
       <div class="map-legend" id="map-legend">
+        <div class="legend-bands" aria-label="Signal bands">
+          <span class="band band-poor">Poor &lt; −85</span>
+          <span class="band band-weak">Weak −85…−75</span>
+          <span class="band band-fair">Fair −75…−65</span>
+          <span class="band band-good">Good −65…−55</span>
+          <span class="band band-excellent">Excellent ≥ −55</span>
+        </div>
         <div class="legend-gradient" id="legend-gradient"></div>
         <div class="legend-ticks">
           <span>−90</span><span>−80</span><span>−70</span><span>−60</span><span>−50</span><span>−35 dBm</span>
         </div>
-        <div class="legend-note" id="legend-note">fixed scale</div>
+        <div class="legend-ticks legend-pct" id="legend-pct">
+          <span>20 %</span><span>40 %</span><span>60 %</span><span>80 %</span><span>100 %</span><span>100 %</span>
+        </div>
+        <div class="legend-note" id="legend-note">fixed scale · % = 2 × (dBm + 100), clamped 0–100</div>
       </div>
       <div class="map-scale" id="map-scale" hidden>
         <span class="scale-bar"></span><span class="scale-label" id="scale-label"></span>
@@ -605,6 +618,7 @@
   <span class="statusbar-hint" id="statusbar-hint">Step 1 · connect the receiver</span>
   <div class="statusbar-actions">
     <button class="link-btn" id="diag-toggle" aria-expanded="false">Diagnostics</button>
+    <button class="link-btn" id="about-toggle" aria-expanded="false">About</button>
     <button class="link-btn" id="settings-toggle" aria-expanded="false">Settings</button>
   </div>
 </footer>
@@ -628,6 +642,24 @@
       <div class="card-title">Transmitters heard</div>
       <ul class="source-list" id="diag-sources"></ul>
     </div>
+  </div>
+</aside>
+
+<aside class="drawer" id="about-drawer" hidden>
+  <div class="drawer-head">
+    <h3>About AirTrace</h3>
+    <button class="icon-btn" data-close="about-drawer">Close</button>
+  </div>
+  <div class="drawer-body">
+    <dl class="map-stats-grid">
+      <div><dt>App version</dt><dd id="about-version">—</dd></div>
+      <div><dt>Build</dt><dd id="about-commit">—</dd></div>
+      <div><dt>Data schema</dt><dd id="about-schema">—</dd></div>
+      <div><dt>RX firmware</dt><dd id="about-rx-fw">—</dd></div>
+      <div><dt>TX firmware</dt><dd id="about-tx-fw">—</dd></div>
+      <div><dt>Source</dt><dd id="about-source">—</dd></div>
+    </dl>
+    <p class="muted small">Runs fully offline: no CDN, no web fonts, no analytics. Signal strength is relative to the capturing device, and the smooth map is an estimate between measured points.</p>
   </div>
 </aside>
 
@@ -679,6 +711,16 @@
         <option value="system">Match system</option>
       </select>
     </label>
+
+    <div class="card">
+      <div class="card-title">Backup and restore</div>
+      <div class="button-row">
+        <button class="btn btn-ghost" id="backup-export" type="button">Export project zip</button>
+        <button class="btn btn-ghost" id="backup-pick" type="button">Restore from file…</button>
+        <input id="backup-file" type="file" accept=".zip,application/zip" hidden>
+      </div>
+      <p class="muted small" id="backup-status">A daily backup is written to data/backups; the newest seven are kept.</p>
+    </div>
 
     <div class="button-row">
       <button class="btn btn-primary" id="settings-save">Save</button>
