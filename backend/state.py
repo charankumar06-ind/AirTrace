@@ -196,6 +196,7 @@ class RuntimeState:
                         float(sample.rssi_dbm),
                         sample.meta.get("tx_mac"),
                         count=int(sample.meta.get("count") or 0),
+                        lost=item.lost,
                     )
             elif isinstance(item, TxStatusLine):
                 self.tx_monitor.feed(item, now)

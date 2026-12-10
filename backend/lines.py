@@ -137,6 +137,8 @@ class RouterWindow:
     link_rssi: int
     src_mac: str
     source: str = "live"
+    #: Beacons the receiver counted as lost in this window (v2 ``$SAMPLE`` only).
+    lost: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +367,7 @@ def _v2_sample(fields: list[str]) -> Line | None:
         rx_ms=_integer(fields[14], 0, MAX_MS),
         link_rssi=link_rssi,
         src_mac=normalise_mac(fields[4]),
+        lost=_integer(fields[9], 0, MAX_SEQ),
     )
 
 

@@ -62,6 +62,9 @@ class PointRecorder:
     #: Router-mode windows and their beacon counts.
     router_windows: int = 0
     router_beacons: int = 0
+    #: Beacons the receiver itself counted as lost (v2 samples only).
+    router_lost: int = 0
+    router_lost_known: bool = False
     first_at: float | None = None
     last_at: float | None = None
 
@@ -80,6 +83,7 @@ class PointRecorder:
         *,
         seq: int | None = None,
         count: int | None = None,
+        lost: int | None = None,
     ) -> None:
         if src_mac is not None:
             if self.src_mac is None:
@@ -98,6 +102,9 @@ class PointRecorder:
         if count is not None:
             self.router_windows += 1
             self.router_beacons += max(0, int(count))
+        if lost is not None:
+            self.router_lost_known = True
+            self.router_lost += max(0, int(lost))
 
     @property
     def elapsed_s(self) -> float:
@@ -140,6 +147,21 @@ def loss_accounting(
     the link counters from the devices table are used, as in v6.
     """
     if recorder.router_windows and not recorder.seqs:
+        if recorder.router_lost_known:
+            # The receiver counted the beacons itself, so no estimate is needed.
+            received = int(recorder.router_beacons)
+            lost = int(recorder.router_lost)
+            expected = received + lost
+            pct = 0.0 if expected == 0 else 100.0 * lost / expected
+            return {
+                "mode": "router",
+                "expected": expected,
+                "received": received,
+                "lost": lost,
+                "loss_pct": round(max(0.0, min(100.0, pct)), 2),
+                "estimated": False,
+                "basis": "receiver beacon count",
+            }
         span = 0.0
         if recorder.first_at is not None and recorder.last_at is not None:
             span = max(0.0, float(recorder.last_at) - float(recorder.first_at))

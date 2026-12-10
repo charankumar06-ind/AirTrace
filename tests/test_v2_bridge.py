@@ -55,6 +55,25 @@ def test_rx_line_becomes_link_summary() -> None:
     assert line.source == "v2"
 
 
+def test_ap_sample_carries_the_receiver_lost_count() -> None:
+    line = parse_line(SAMPLE)
+    assert isinstance(line, RouterWindow)
+    assert line.count == 5
+    assert line.lost == 2
+
+
+def test_v2_sample_loss_is_used_for_the_recording() -> None:
+    from backend.points import PointRecorder, loss_accounting
+
+    recorder = PointRecorder(x=1.0, y=1.0, started=0.0, duration=10.0, discard=0.0)
+    recorder.add(1.0, -61.4, "58:2a:bd:6f:c5:14", count=5, lost=2)
+    accounting = loss_accounting(recorder, now=2.0, expected=0, received=0)
+    assert accounting["received"] == 5
+    assert accounting["lost"] == 2
+    assert accounting["estimated"] is False
+    assert accounting["loss_pct"] == 28.57
+
+
 def test_v2_stream_reports_no_loss() -> None:
     from backend.devices import DeviceTable
 

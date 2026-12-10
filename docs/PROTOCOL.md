@@ -251,7 +251,7 @@ is asked. The host keeps working with them; nothing on the v4 side changes.
 | `$BOOT,RX,<fw>,<mac>` | — | Only the board's own MAC is remembered here |
 | `$STATUS,RX,...` | `HELLO,RX` | 1 Hz; keeps the RX `ONLINE` |
 | `$RX,...` | `P` | One link packet |
-| `$SAMPLE,...` with `src=AP` | `R` | One router window; `n` is `count`, `NA` fields mean `count=0` |
+| `$SAMPLE,...` with `src=AP` | `R` | One router window; `n` is `count`, `lost` is kept, `NA` fields mean `count=0` |
 | `$SAMPLE,...` with `src=ESPNOW` | — | Repeats packets that already arrive as `$RX` |
 | `$AP,...` | `A` | One network from `SCAN` |
 | `$ACK,...` / `$ERR,...` | `ACK` / `ERR,RX` | |
@@ -260,14 +260,16 @@ is asked. The host keeps working with them; nothing on the v4 side changes.
 ### Writing
 
 The host sends: `HELLO` once, `STATUS` every second, `STREAM 1` in ESPNOW mode,
-and one `SAMPLE <id> 5 1000` after another in AP mode.
+and one `SAMPLE <id> 10 2000` after another in AP mode. The next `SAMPLE` goes out
+as soon as the answer arrives, so no gap is counted as lost beacons.
 
 ### Limits
 
 1. `STREAM` sends at most 5 lines per second, so the sequence numbers have
    gaps that are not lost packets. The app therefore shows no link loss for a
    v2 stream (`—` in Packet accuracy), and a recording reports 0% loss from the
-   packet counters. Only an AP `SAMPLE` carries a true loss figure.
+   packet counters. Only an AP `$SAMPLE` carries a true loss figure: the
+   recording uses the `lost` count the RX measured, not an estimate.
 2. v2.0 has no `MODE`/`CH`/`BSSID` commands for the host and no `ATC1` config
    beacon. The host follows the RX's own `SOURCE`: set `SOURCE AP <bssid> <ch>`
    on the RX with the Arduino Serial Monitor, then the host samples it.

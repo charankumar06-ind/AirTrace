@@ -708,9 +708,10 @@ class SurveyV6:
         *,
         seq: int | None = None,
         count: int | None = None,
+        lost: int | None = None,
     ) -> None:
         if self.recorder is not None:
-            self.recorder.add(now, rssi, src_mac, seq=seq, count=count)
+            self.recorder.add(now, rssi, src_mac, seq=seq, count=count, lost=lost)
 
     def cancel(self, now: float) -> dict[str, Any]:
         if self.recorder is None:

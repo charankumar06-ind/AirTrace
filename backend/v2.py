@@ -18,12 +18,12 @@ from __future__ import annotations
 import contextlib
 
 STATUS_INTERVAL_S = 1.0
-SAMPLE_INTERVAL_S = 0.2
+SAMPLE_INTERVAL_S = 0.0
 SAMPLE_TIMEOUT_S = 3.0
 #: Packets per sample, and the sample timeout. Five beacons at 102.4 ms is
 #: about half a second, so a window closes quickly and often.
-SAMPLE_PACKETS = 5
-SAMPLE_TIMEOUT_MS = 1000
+SAMPLE_PACKETS = 10
+SAMPLE_TIMEOUT_MS = 2000
 #: A v2 board says nothing until asked. After this long with no line at all,
 #: send one HELLO. A v4 board speaks first, so it never sees this probe.
 SILENCE_PROBE_S = 2.0
@@ -71,7 +71,9 @@ class V2Driver:
             if fields[1].upper() == "STREAM":
                 self._stream_on = fields[2].strip() == "1"
         elif tag == "$SAMPLE":
+            # Ask for the next window at once: a gap would look like lost beacons.
             self._sample_open = False
+            self._sample_sent_at = _NEVER
 
     # -- output ----------------------------------------------------------- #
 
