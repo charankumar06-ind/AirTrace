@@ -603,7 +603,7 @@ class RuntimeState:
             min_10s, max_10s = None, None
             received_pkts = None
         else:
-            rssi_val = int(selected.rssi[-1]) if selected.rssi else self._last_rssi
+            rssi_val = int(selected.rssi[-1]) if selected.rssi else None
             pps_val = selected.tracker.pps(now)
             loss_val = selected.tracker.loss_pct(now)
             snap_tr = selected.tracker.snapshot(now)

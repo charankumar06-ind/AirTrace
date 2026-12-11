@@ -205,16 +205,49 @@ class AckLine:
 
 @dataclass(frozen=True, slots=True)
 class ApScanLine:
-    """One network from ``SCAN``: ``A,<bssid>,<ch>,<rssi>,<ssid>``.
-
-    The SSID is the rest of the line and may contain commas; empty means hidden.
-    """
+    """One network from ``SCAN``: ``A,<bssid>,<ch>,<rssi>,<ssid>`` or ``$AP,<ssid>,<bssid>,<rssi>,<ch>,<auth>``."""
 
     bssid: str
     channel: int
     rssi: int
     ssid: str
     source: str = "live"
+
+
+@dataclass(frozen=True, slots=True)
+class TrackRssiLine:
+    """One fresh RSSI sample from ``TRACK``: ``$RSSI,<bssid>,<rssi>,<ch>,<ms>,<seq>``."""
+
+    bssid: str
+    rssi: int
+    channel: int
+    uptime_ms: int
+    seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrackMissLine:
+    """One missed sample from ``TRACK``: ``$MISS,<seq>``."""
+
+    seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrackEndLine:
+    """End of ``TRACK`` burst: ``$TRACK_END,<received>,<missed>,<total_ms>``."""
+
+    received: int
+    missed: int
+    total_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class StatusExtLine:
+    """Extended status: ``$STATUS_EXT,<fw>,<uptime_ms>,<last_rssi_ms>``."""
+
+    firmware: str
+    uptime_ms: int
+    last_rssi_ms: int
 
 
 Line = (
@@ -229,6 +262,10 @@ Line = (
     | CfgTxLine
     | AckLine
     | ApScanLine
+    | TrackRssiLine
+    | TrackMissLine
+    | TrackEndLine
+    | StatusExtLine
 )
 
 MODES = ("LINK", "ROUTER")
@@ -413,12 +450,51 @@ def _parse_v2(line: str) -> Line | None:
     if tag == "$SAMPLE":
         return _v2_sample(fields)
 
-    if tag == "$AP" and len(fields) == 6:
+    if tag == "$AP":
+        if "," not in line:
+            raise ValueError("$AP needs 6 fields")
+        _, rest = line.split(",", 1)
+        parts = rest.rsplit(",", 4)
+        if len(parts) != 5:
+            raise ValueError("$AP needs 6 fields")
+        ssid, bssid_raw, rssi_raw, ch_raw, _auth = [p.strip() for p in parts]
         return ApScanLine(
-            bssid=normalise_mac(fields[2]),
-            channel=_integer(fields[4], 1, 196),
-            rssi=_integer(fields[3], RSSI_MIN_DBM, RSSI_MAX_DBM),
-            ssid=fields[1],
+            bssid=normalise_mac(bssid_raw),
+            channel=_integer(ch_raw, 1, 196),
+            rssi=_integer(rssi_raw, -95, -20),
+            ssid=ssid,
+        )
+
+    if tag == "$RSSI":
+        if len(fields) != 6:
+            raise ValueError("$RSSI needs 6 fields")
+        return TrackRssiLine(
+            bssid=normalise_mac(fields[1]),
+            rssi=_integer(fields[2], -95, -20),
+            channel=_integer(fields[3], 1, 14),
+            uptime_ms=_integer(fields[4], 0, MAX_MS),
+            seq=_integer(fields[5], 0, MAX_SEQ),
+        )
+
+    if tag == "$MISS":
+        if len(fields) != 2:
+            raise ValueError("$MISS needs 2 fields")
+        return TrackMissLine(seq=_integer(fields[1], 0, MAX_SEQ))
+
+    if tag == "$TRACK_END":
+        if len(fields) != 4:
+            raise ValueError("$TRACK_END needs 4 fields")
+        return TrackEndLine(
+            received=_integer(fields[1], 0, MAX_SEQ),
+            missed=_integer(fields[2], 0, MAX_SEQ),
+            total_ms=_integer(fields[3], 0, MAX_MS),
+        )
+
+    if tag == "$STATUS_EXT" and len(fields) == 4:
+        return StatusExtLine(
+            firmware=fields[1],
+            uptime_ms=_integer(fields[2], 0, MAX_MS),
+            last_rssi_ms=_integer(fields[3], 0, MAX_MS),
         )
 
     if tag == "$ACK" and len(fields) == 3 and fields[1]:

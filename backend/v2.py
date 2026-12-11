@@ -93,13 +93,54 @@ class V2Driver:
             self._scan_started_at: float | None = None
             self._scan_done_at: float | None = None
             self._scan_rows: list[dict[str, object]] = []
+            # Track
+            self._track_requested = False
+            self._track_command_sent_at = _NEVER
+            self._tracking = False
+            self._track_bssid: str | None = None
+            self._track_channel: int | None = None
+            self._track_count: int = 15
+            self._track_started_at: float | None = None
+            self._track_done_at: float | None = None
+            self._track_samples: list[dict[str, object]] = []
+            self._track_misses: list[int] = []
+            self._track_error: str | None = None
+            self.uptime_ms: int | None = None
+            self.last_rssi_ms: int | None = None
+            # Single source of truth keyed by UPPERCASE BSSID (newest always overwrites)
+            self._bssid_store: dict[str, dict[str, object]] = {}
+            self._seq_counter: int = 0
+            self._track_supported: bool = True
+            self.last_cmd: str | None = None
+            self.last_cmd_at: float | None = None
+            self.last_raw_line: str | None = None
+            self.last_raw_at: float | None = None
+            self.last_raw_bytes: int = 0
+            self.last_parsed: dict[str, object] | None = None
+            self.pipe_stats: dict[str, int] = {
+                "lines_rx": 0,
+                "parsed_ok": 0,
+                "malformed": 0,
+                "ignored": 0,
+                "duplicates": 0,
+            }
 
     # -- input ------------------------------------------------------------ #
 
     def observe(self, line: str) -> None:
         """Read one raw line from the port; only ``$`` lines matter."""
+        raw_bytes = len(line.encode("utf-8", errors="replace"))
         text = line.strip()
+        if not text:
+            return
+        with self._lock:
+            self.pipe_stats["lines_rx"] += 1
+            self.last_raw_line = text
+            self.last_raw_at = time.time()
+            self.last_raw_bytes = raw_bytes
         if not text.startswith("$"):
+            with self._lock:
+                self.pipe_stats["ignored"] += 1
             return
         fields = [part.strip() for part in text.split(",")]
         tag = fields[0].upper()
@@ -150,16 +191,76 @@ class V2Driver:
                 self._scan_rows = []
                 self.scan_error = None
             elif tag == "$AP":
-                if len(fields) >= 6:
-                    self._scan_rows.append(
-                        {
-                            "ssid": fields[1],
-                            "bssid": fields[2].lower(),
-                            "rssi": _to_int(fields[3]),
-                            "channel": _to_int(fields[4]),
-                            "security": fields[5] or "unknown",
-                        }
-                    )
+                if "," in text:
+                    _, rest = text.split(",", 1)
+                    parts = [p.strip() for p in rest.rsplit(",", 4)]
+                    if len(parts) == 5:
+                        rssi_val = _to_int(parts[2])
+                        ch_val = _to_int(parts[3])
+                        bssid_up = parts[1].upper()
+                        if _MAC_RE.match(bssid_up.lower()) and rssi_val is not None and -95 <= rssi_val <= -20 and ch_val is not None:
+                            self._seq_counter += 1
+                            now_ts = time.time()
+                            rec = {
+                                "ssid": parts[0],
+                                "bssid": bssid_up,
+                                "rssi": rssi_val,
+                                "channel": ch_val,
+                                "auth": parts[4] or "unknown",
+                                "security": parts[4] or "unknown",
+                                "seq": self._seq_counter,
+                                "rx_ts": now_ts,
+                                "source": "SCAN",
+                            }
+                            self._scan_rows.append(rec)
+                            self._bssid_store[bssid_up] = rec  # ALWAYS overwrite (never first-wins)
+                            self.last_parsed = rec
+                            self.pipe_stats["parsed_ok"] += 1
+                        else:
+                            self.pipe_stats["malformed"] += 1
+                    else:
+                        self.pipe_stats["malformed"] += 1
+                else:
+                    self.pipe_stats["malformed"] += 1
+            elif tag == "$RSSI" and len(fields) == 6:
+                rssi_val = _to_int(fields[2])
+                ch_val = _to_int(fields[3])
+                ms_val = _to_int(fields[4])
+                seq_val = _to_int(fields[5])
+                bssid_up = fields[1].upper()
+                if _MAC_RE.match(bssid_up.lower()) and rssi_val is not None and -95 <= rssi_val <= -20:
+                    self._seq_counter += 1
+                    now_ts = time.time()
+                    prev = self._bssid_store.get(bssid_up, {})
+                    rec = {
+                        "ssid": prev.get("ssid", ""),
+                        "bssid": bssid_up,
+                        "rssi": rssi_val,
+                        "channel": ch_val,
+                        "auth": prev.get("auth", ""),
+                        "uptime_ms": ms_val,
+                        "fw_seq": seq_val,
+                        "seq": self._seq_counter,
+                        "rx_ts": now_ts,
+                        "source": "TRACK",
+                    }
+                    self._bssid_store[bssid_up] = rec  # ALWAYS overwrite
+                    self._track_samples.append(rec)
+                    self.last_parsed = rec
+                    self.pipe_stats["parsed_ok"] += 1
+                else:
+                    self.pipe_stats["malformed"] += 1
+            elif tag == "$MISS" and len(fields) == 2:
+                seq_val = _to_int(fields[1])
+                if seq_val is not None:
+                    self._track_misses.append(seq_val)
+            elif tag == "$TRACK_END":
+                self._tracking = False
+                self._track_done_at = time.monotonic()
+                self._track_requested = False
+            elif tag == "$STATUS_EXT" and len(fields) == 4:
+                self.uptime_ms = _to_int(fields[2])
+                self.last_rssi_ms = _to_int(fields[3])
             elif tag == "$SCAN_END":
                 self._scanning = False
                 self._scan_done_at = time.monotonic()
@@ -177,6 +278,12 @@ class V2Driver:
                     self.scan_error = message
                     self._scanning = False
                     self._scan_requested = False
+                elif fields[1].upper() == "TRACK":
+                    self._track_error = message
+                    self._tracking = False
+                    self._track_requested = False
+                    if "unknown" in fields[2].lower():
+                        self._track_supported = False
 
     # -- source control --------------------------------------------------- #
 
@@ -259,19 +366,22 @@ class V2Driver:
         with self._lock:
             networks: dict[str, dict[str, object]] = {}
             for row in self._scan_rows:
-                key = str(row["bssid"])
+                key = str(row["bssid"]).upper()
                 ssid = str(row.get("ssid") or "")
-                entry = networks.setdefault(
-                    key,
-                    {
+                if key not in networks:
+                    networks[key] = {
                         "bssid": key,
                         "ssid": ssid,
                         "hidden": not ssid,
                         "channels": [],
                         "rssi": row.get("rssi"),
                         "security": row.get("security"),
-                    },
-                )
+                    }
+                entry = networks[key]
+                entry["rssi"] = row.get("rssi")  # newest always overwrites
+                if ssid:
+                    entry["ssid"] = ssid
+                    entry["hidden"] = False
                 channel = row.get("channel")
                 if channel is not None and channel not in entry["channels"]:
                     entry["channels"].append(channel)
@@ -320,18 +430,117 @@ class V2Driver:
                     "Check the board and try again."
                 )
 
+    def start_track(self, bssid: str, channel: int, count: int = 15) -> dict[str, object]:
+        clean_bssid = str(bssid or "").strip().upper().replace("-", ":")
+        if not _MAC_RE.match(clean_bssid.lower()):
+            raise ValueError("Invalid BSSID for TRACK.")
+        ch = int(channel)
+        n = max(1, min(200, int(count)))
+        with self._lock:
+            if not self.seen:
+                return {"started": False, "reason": "The receiver has not been heard yet."}
+            if not self._track_supported:
+                return {"started": False, "fallback": "scan", "reason": "Firmware does not support TRACK; use SCAN fallback."}
+            if self._scanning or self._tracking:
+                return {"started": False, "reason": "Receiver is busy scanning or tracking."}
+            self._track_bssid = clean_bssid
+            self._track_channel = ch
+            self._track_count = n
+            self._track_requested = True
+            self._track_command_sent_at = _NEVER
+            self._tracking = True
+            self._track_started_at = time.monotonic()
+            self._track_done_at = None
+            self._track_samples = []
+            self._track_misses = []
+            self._track_error = None
+            return {"started": True, "bssid": clean_bssid, "channel": ch, "count": n}
+
+    def poll_selected(self, bssid: str, channel: int) -> dict[str, object]:
+        """Targeted 1-2s live poll: prefers TRACK,<BSSID>,<ch>,3; falls back to SCAN."""
+        clean_bssid = str(bssid or "").strip().upper().replace("-", ":")
+        if not _MAC_RE.match(clean_bssid.lower()):
+            return {"started": False, "reason": "Invalid BSSID"}
+        with self._lock:
+            if not self.seen:
+                return {"started": False, "reason": "Receiver not heard yet."}
+            if self._scanning or self._tracking:
+                return {"started": False, "reason": "Busy"}
+            if self._track_supported:
+                return self.start_track(clean_bssid, channel, 3)
+            return self.start_scan()
+
+    def pipeline_snapshot(self, selected_bssid: str | None = None) -> dict[str, object]:
+        with self._lock:
+            key = str(selected_bssid or "").strip().upper().replace("-", ":")
+            selected_record = dict(self._bssid_store[key]) if key and key in self._bssid_store else None
+            matched = selected_record is not None
+            return {
+                "last_cmd": self.last_cmd,
+                "last_cmd_at": self.last_cmd_at,
+                "last_raw_line": self.last_raw_line,
+                "last_raw_at": self.last_raw_at,
+                "last_raw_bytes": self.last_raw_bytes,
+                "last_parsed": dict(self.last_parsed) if self.last_parsed else None,
+                "selected_bssid": key or None,
+                "matched": matched,
+                "selected_record": selected_record,
+                "store_size": len(self._bssid_store),
+                "track_supported": self._track_supported,
+                "stats": {
+                    **self.pipe_stats,
+                    "matched_selected": 1 if matched else 0,
+                },
+            }
+
+    def track_snapshot(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "tracking": bool(self._tracking),
+                "bssid": self._track_bssid,
+                "channel": self._track_channel,
+                "target": self._track_count,
+                "samples": list(self._track_samples),
+                "misses": list(self._track_misses),
+                "received": len(self._track_samples),
+                "missed": len(self._track_misses),
+                "error": self._track_error,
+                "done": self._track_done_at is not None,
+            }
+
+    def _maybe_track(self, now: float, out: list[bytes]) -> None:
+        if not self._track_requested:
+            return
+        if self._scanning and self._scan_command_sent_at != _NEVER:
+            return  # single writer queue: wait for active SCAN to finish
+        if self._track_command_sent_at == _NEVER:
+            cmd = f"TRACK,{self._track_bssid},{self._track_channel},{self._track_count}"
+            out.append(f"{cmd}\n".encode())
+            self.last_cmd = cmd
+            self.last_cmd_at = time.time()
+            self._track_command_sent_at = now
+            return
+        if self._tracking and (now - self._track_command_sent_at) > 6.0:
+            self._tracking = False
+            self._track_requested = False
+            self._track_error = "TRACK timed out after 6 s."
+
     def _maybe_scan(self, now: float, out: list[bytes]) -> None:
         if not self._scan_requested:
             return
+        if self._tracking and self._track_command_sent_at != _NEVER:
+            return  # single writer queue: wait for active TRACK to finish
         if self._scan_command_sent_at == _NEVER:
             out.append(b"SCAN\n")
+            self.last_cmd = "SCAN"
+            self.last_cmd_at = time.time()
             self._scan_command_sent_at = now
             return
-        if self._scanning and (now - self._scan_command_sent_at) > SCAN_TIMEOUT_S:
+        if self._scanning and (now - self._scan_command_sent_at) > 6.0:
             self._scanning = False
             self._scan_requested = False
             self.scan_error = (
-                "The receiver did not finish the scan within 8 s. "
+                "The receiver did not finish the scan within 6 s. "
                 "It may be busy; try again."
             )
 
@@ -355,8 +564,9 @@ class V2Driver:
 
             self._maybe_source(now, out)
             self._maybe_scan(now, out)
-            if self._scanning:
-                # A scan blocks the radio: stop windows and the stream so the
+            self._maybe_track(now, out)
+            if self._scanning or self._tracking:
+                # A scan/track blocks the radio: stop windows and the stream so the
                 # rows are not mixed with measurement lines.
                 if self._stream_on:
                     self._stream_on = False

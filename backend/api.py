@@ -611,6 +611,73 @@ def create_app(
             return {"scanning": False, "rows": [], "networks": 0, "error": None}
         return runtime.reader.v2_scan_snapshot()
 
+    @app.post("/api/track")
+    def v2_track_start(payload: dict[str, Any]) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            raise HTTPException(status_code=409, detail="TRACK needs live hardware.")
+        try:
+            result = runtime.reader.v2_start_track(
+                str(payload.get("bssid", "")),
+                int(payload.get("channel", 1)),
+                int(payload.get("samples", 15)),
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not result.get("started"):
+            raise HTTPException(status_code=409, detail=str(result.get("reason")))
+        return result
+
+    @app.get("/api/track")
+    def v2_track_view() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"tracking": False, "samples": [], "misses": [], "received": 0, "missed": 0, "error": None}
+        return runtime.reader.v2_track_snapshot()
+
+    @app.get("/api/rawlog")
+    def raw_log_view() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"lines": [], "malformed": 0, "total_lines": 0, "last_error": None}
+        return runtime.reader.raw_log_snapshot()
+
+    @app.get("/api/pipeline")
+    def pipeline_view(bssid: str | None = None) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"available": False, "selected_record": None, "stats": {}}
+        return {"available": True, **runtime.reader.v2_pipeline_snapshot(bssid)}
+
+    @app.post("/api/probe/poll")
+    def probe_poll(payload: dict[str, Any]) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"started": False, "reason": "No serial reader in simulated mode."}
+        return runtime.reader.v2_poll_selected(
+            str(payload.get("bssid", "")),
+            int(payload.get("channel", 1)),
+        )
+
+    @app.get("/api/serial_probe")
+    def serial_probe_view(bssid: str | None = None) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        if runtime.reader is None:
+            return {"available": False, "lines": [], "selected_record": None}
+        key = str(bssid or "").strip().upper().replace("-", ":")
+        raw = runtime.reader.raw_log_snapshot()
+        pipe = runtime.reader.v2_pipeline_snapshot(key)
+        filtered = [
+            l for l in (raw.get("lines") or [])
+            if not key or key in str(l.get("raw", "")).upper()
+        ]
+        return {
+            "available": True,
+            "selected_bssid": key or None,
+            "selected_record": pipe.get("selected_record"),
+            "lines": filtered[-30:],
+        }
+
     @app.get("/api/tx/v2")
     def v2_tx_view() -> dict[str, Any]:
         runtime = runtime_of(app)

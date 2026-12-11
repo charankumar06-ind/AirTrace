@@ -99,6 +99,7 @@ class SerialReader:
         #: v2.0 boards are silent until asked, so the reader drives them.
         self._v2 = V2Driver()
         self._v2_buffer = bytearray()
+        self._raw_log: deque[dict[str, object]] = deque(maxlen=50)
         #: The source the user chose. It survives a reconnect and a board reset,
         #: and it is sent again as soon as the port opens.
         self._v2_saved_source: dict[str, object] | None = None
@@ -125,6 +126,30 @@ class SerialReader:
 
     def v2_scan_snapshot(self) -> dict[str, object]:
         return self._v2.scan_snapshot()
+
+    def v2_start_track(self, bssid: str, channel: int, count: int = 15) -> dict[str, object]:
+        return self._v2.start_track(bssid, channel, count)
+
+    def v2_track_snapshot(self) -> dict[str, object]:
+        return self._v2.track_snapshot()
+
+    def v2_poll_selected(self, bssid: str, channel: int) -> dict[str, object]:
+        return self._v2.poll_selected(bssid, channel)
+
+    def v2_pipeline_snapshot(self, selected_bssid: str | None = None) -> dict[str, object]:
+        return self._v2.pipeline_snapshot(selected_bssid)
+
+    def raw_log_snapshot(self) -> dict[str, object]:
+        stats = self._parser.stats
+        return {
+            "lines": list(self._raw_log),
+            "malformed": int(stats.malformed),
+            "total_lines": int(stats.lines),
+            "last_error": stats.last_error,
+            "firmware": self._v2.firmware,
+            "uptime_ms": self._v2.uptime_ms,
+            "last_rssi_ms": self._v2.last_rssi_ms,
+        }
 
     def _restore_v2_source(self) -> None:
         saved = self._v2_saved_source
@@ -271,7 +296,10 @@ class SerialReader:
         while b"\n" in self._v2_buffer:
             raw, _, rest = self._v2_buffer.partition(b"\n")
             self._v2_buffer = bytearray(rest)
-            self._v2.observe(raw.decode("ascii", errors="replace"))
+            text = raw.decode("ascii", errors="replace").strip()
+            if text:
+                self._raw_log.append({"ts": time.time(), "raw": text})
+            self._v2.observe(text)
         if len(self._v2_buffer) > 4096:
             del self._v2_buffer[:-512]
 

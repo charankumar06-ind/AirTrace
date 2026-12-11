@@ -68,6 +68,18 @@ sudo usermod -aG dialout "$USER"
 
 On Windows, double-click **`run.bat`**. On the Pi, run **`./run.sh`**. Both make `.venv` on the first run, install the packages and start the live app. `run.sh --simulate` starts the simulator.
 
+## Review Edition (BCS586)
+
+A simplified 4-step Wi-Fi-only heatmap for a review panel, served at `/review/`. It reuses the same backend and serial code; Demo Mode runs fully in the browser and is labelled "Simulated".
+
+Run:
+
+```powershell
+.venv\Scripts\python -m backend.main
+```
+
+Open `http://127.0.0.1:8000/review/`. Demo Mode needs no hardware.
+
 ## Choose what the receiver measures
 
 The **Signal source** card is the first card of step 1. It writes the source to the RX, which keeps it in flash, and AirTrace sends it again after every reconnect.
