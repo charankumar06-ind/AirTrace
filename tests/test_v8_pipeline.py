@@ -8,7 +8,7 @@ def test_t1_t2_newest_overwrites_and_case_insensitive_bssid() -> None:
     drv = V2Driver()
     drv.observe("$STATUS,RX,2.1,AP,13,B4:3D:08:66:18:38,1,-32,5,5000,0,0")
 
-    # Simulate moving from 1 m (-32) -> 3 m (-49) -> 6 m (-58) -> 10 m (-67) -> 15 m (-74) -> 20 m (-78)
+    # Simulate moving from 1 m (-32) -> 3 m (-49) -> 6 m (-58) -> 10 m (-67) -> 20 m (-78)
     expected = [-32, -49, -58, -67, -74, -78]
     for idx, rssi in enumerate(expected, start=1):
         drv.observe("$SCAN_BEGIN")

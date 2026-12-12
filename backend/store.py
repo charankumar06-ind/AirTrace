@@ -16,6 +16,9 @@ from typing import Any
 
 from backend.points import iso_from_epoch
 
+# [SQLITE STORE]
+# Persistent SQLite database in WAL mode. Safely stores raw RSSI samples,
+# recorded survey points, room layouts, and saved source/port settings.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

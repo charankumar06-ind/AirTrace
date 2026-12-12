@@ -18,14 +18,13 @@ the received lines back with :meth:`V2Driver.observe`.
 
 from __future__ import annotations
 
-import contextlib
 import re
 import threading
 import time
 
 STATUS_INTERVAL_S = 1.0
 SAMPLE_INTERVAL_S = 0.0
-SAMPLE_TIMEOUT_S = 3.0
+SAMPLE_TIMEOUT_S = 4.0
 #: AP mode counts beacons: five beacons at 102.4 ms is half a second.
 AP_SAMPLE_PACKETS = 10
 AP_SAMPLE_TIMEOUT_MS = 2000
@@ -86,6 +85,10 @@ class V2Driver:
             self._source_sends = 0
             self._source_ack: str | None = None
             self._source_resend_done = False
+            self._status_verified = False
+            self.restarted = False
+            self.boot_count = 0
+            self.own_mac: str | None = None
             # Scan
             self._scan_requested = False
             self._scan_command_sent_at = _NEVER
@@ -93,6 +96,7 @@ class V2Driver:
             self._scan_started_at: float | None = None
             self._scan_done_at: float | None = None
             self._scan_rows: list[dict[str, object]] = []
+            self._scan_rejected = 0
             # Track
             self._track_requested = False
             self._track_command_sent_at = _NEVER
@@ -127,6 +131,9 @@ class V2Driver:
 
     # -- input ------------------------------------------------------------ #
 
+    # [RX PROTOCOL INGEST]
+    # Reads $-prefixed lines from the ESP32 RX: $BOOT detects resets, $STATUS verifies
+    # the active mode/channel, $AP stores Wi-Fi scan results, and $RSSI/$SAMPLE carry data.
     def observe(self, line: str) -> None:
         """Read one raw line from the port; only ``$`` lines matter."""
         raw_bytes = len(line.encode("utf-8", errors="replace"))
@@ -141,33 +148,84 @@ class V2Driver:
         if not text.startswith("$"):
             with self._lock:
                 self.pipe_stats["ignored"] += 1
+                if self._scanning:
+                    self.pipe_stats["malformed"] += 1
+                    self._scan_rejected += 1
             return
         fields = [part.strip() for part in text.split(",")]
         tag = fields[0].upper()
         with self._lock:
             self.seen = True
-            if tag == "$STATUS" and len(fields) >= 6:
+            if tag == "$BOOT":
+                if len(fields) >= 4 and fields[1].upper() == "RX":
+                    self.firmware = fields[2] or self.firmware
+                    clean_own = fields[3].strip().lower().replace("-", ":")
+                    if _MAC_RE.match(clean_own):
+                        self.own_mac = clean_own
+                self.boot_count += 1
+                self.restarted = True
+                self.source = None
+                self.channel = None
+                self._stream_on = False
+                self._sample_open = False
+                self._sample_sent_at = _NEVER
+                self._scanning = False
+                self._scan_requested = False
+                self._tracking = False
+                self._track_requested = False
+                self._source_ack = None
+                self._source_sent_at = _NEVER
+                self._source_sends = 0
+                self._source_resend_done = False
+                self._status_verified = False
+                self.source_warning = None
+                self.source_error = None
+                self._bssid_store.clear()
+                self.last_parsed = None
+            elif tag == "$STATUS" and len(fields) >= 6:
                 firmware = fields[2] or self.firmware
                 source = fields[3].upper() or self.source
-                if (
+                ch_val = _to_int(fields[4])
+                mac_val = fields[5].strip().lower().replace("-", ":")
+                bssid_mismatch = (
+                    self.desired_source == SOURCE_AP
+                    and self.desired_bssid is not None
+                    and self.own_mac is not None
+                    and mac_val != self.own_mac
+                    and _MAC_RE.match(mac_val)
+                    and mac_val != self.desired_bssid
+                )
+                ch_mismatch = (
+                    self.desired_channel is not None
+                    and ch_val is not None
+                    and ch_val != self.desired_channel
+                )
+                src_mismatch = (
                     self.desired_source is not None
-                    and source
+                    and bool(source)
                     and source != self.desired_source
-                    and not self._source_resend_done
-                ):
-                    # The status field is the truth. Ask again once.
-                    self.source_warning = (
-                        f"The receiver reports source {source}, not {self.desired_source}. "
-                        "Asking it to change again."
-                    )
-                    self._source_ack = None
-                    self._source_sent_at = _NEVER
-                    self._source_sends = 0
-                    self._source_resend_done = True
+                )
+                if src_mismatch or bssid_mismatch or ch_mismatch:
+                    self._status_verified = False
+                    if not self._source_resend_done:
+                        # The status field is the truth. Ask again once.
+                        self.source_warning = (
+                            f"The receiver reports source {source}, not {self.desired_source}. "
+                            "Asking it to change again."
+                        )
+                        self._source_ack = None
+                        self._source_sent_at = _NEVER
+                        self._source_sends = 0
+                        self._source_resend_done = True
+                elif self.desired_source is not None and source == self.desired_source:
+                    self._status_verified = True
+                    self.restarted = False
+                    self.source_warning = None
+                    self.source_error = None
                 self.firmware = firmware
                 self.source = source
-                with contextlib.suppress(ValueError):
-                    self.channel = int(fields[4])
+                if ch_val is not None:
+                    self.channel = ch_val
                 self.mac = fields[5] or self.mac
             elif tag == "$ACK" and len(fields) >= 3:
                 command = fields[1].upper()
@@ -189,6 +247,7 @@ class V2Driver:
                 self._scan_started_at = time.monotonic()
                 self._scan_done_at = None
                 self._scan_rows = []
+                self._scan_rejected = 0
                 self.scan_error = None
             elif tag == "$AP":
                 if "," in text:
@@ -198,7 +257,14 @@ class V2Driver:
                         rssi_val = _to_int(parts[2])
                         ch_val = _to_int(parts[3])
                         bssid_up = parts[1].upper()
-                        if _MAC_RE.match(bssid_up.lower()) and rssi_val is not None and -95 <= rssi_val <= -20 and ch_val is not None:
+                        valid_ap = (
+                            _MAC_RE.match(bssid_up.lower())
+                            and rssi_val is not None
+                            and -95 <= rssi_val <= -20
+                            and ch_val is not None
+                            and 1 <= ch_val <= 14
+                        )
+                        if valid_ap:
                             self._seq_counter += 1
                             now_ts = time.time()
                             rec = {
@@ -218,17 +284,27 @@ class V2Driver:
                             self.pipe_stats["parsed_ok"] += 1
                         else:
                             self.pipe_stats["malformed"] += 1
+                            if self._scanning:
+                                self._scan_rejected += 1
                     else:
                         self.pipe_stats["malformed"] += 1
+                        if self._scanning:
+                            self._scan_rejected += 1
                 else:
                     self.pipe_stats["malformed"] += 1
+                    if self._scanning:
+                        self._scan_rejected += 1
             elif tag == "$RSSI" and len(fields) == 6:
                 rssi_val = _to_int(fields[2])
                 ch_val = _to_int(fields[3])
                 ms_val = _to_int(fields[4])
                 seq_val = _to_int(fields[5])
                 bssid_up = fields[1].upper()
-                if _MAC_RE.match(bssid_up.lower()) and rssi_val is not None and -95 <= rssi_val <= -20:
+                if (
+                    _MAC_RE.match(bssid_up.lower())
+                    and rssi_val is not None
+                    and -95 <= rssi_val <= -20
+                ):
                     self._seq_counter += 1
                     now_ts = time.time()
                     prev = self._bssid_store.get(bssid_up, {})
@@ -306,6 +382,13 @@ class V2Driver:
                 raise ValueError("Choose the router channel (1-14) for AP mode.") from error
             if not 1 <= clean_channel <= 14:
                 raise ValueError("The router channel must be between 1 and 14.")
+        elif channel is not None:
+            try:
+                clean_channel = int(channel)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as error:
+                raise ValueError("The TX channel must be between 1 and 14.") from error
+            if not 1 <= clean_channel <= 14:
+                raise ValueError("The TX channel must be between 1 and 14.")
         with self._lock:
             changed = (
                 wanted != self.desired_source
@@ -320,8 +403,13 @@ class V2Driver:
                 self._source_sends = 0
                 self._source_ack = None
                 self._source_resend_done = False
+                self._status_verified = False
                 self.source_error = None
                 self.source_warning = None
+                self._bssid_store.clear()
+                self.last_parsed = None
+                self._track_samples = []
+                self._track_misses = []
             return self.source_snapshot()
 
     def source_snapshot(self) -> dict[str, object]:
@@ -336,6 +424,9 @@ class V2Driver:
                 "reported": self.source,
                 "channel": self.channel,
                 "confirmed": confirmed,
+                "status_verified": bool(self._status_verified),
+                "restarted": bool(self.restarted),
+                "boot_count": self.boot_count,
                 "warning": self.source_warning,
                 "error": self.source_error,
                 "last_error": self.last_error,
@@ -359,6 +450,7 @@ class V2Driver:
             self._scan_started_at = time.monotonic()
             self._scan_done_at = None
             self._scan_rows = []
+            self._scan_rejected = 0
             self.scan_error = None
             return {"started": True}
 
@@ -396,6 +488,7 @@ class V2Driver:
                 "scanning": bool(self._scanning),
                 "rows": rows,
                 "networks": len(rows),
+                "rejected": self._scan_rejected,
                 "elapsed_s": elapsed,
                 "error": self.scan_error,
                 "done": self._scan_done_at is not None,
@@ -409,6 +502,8 @@ class V2Driver:
             return (
                 f"SOURCE AP {self.desired_bssid} {self.desired_channel}\n".encode()
             )
+        if self.desired_channel is not None:
+            return f"CH {self.desired_channel}\nSOURCE ESPNOW\n".encode()
         return b"SOURCE ESPNOW\n"
 
     def _maybe_source(self, now: float, out: list[bytes]) -> None:
@@ -440,7 +535,11 @@ class V2Driver:
             if not self.seen:
                 return {"started": False, "reason": "The receiver has not been heard yet."}
             if not self._track_supported:
-                return {"started": False, "fallback": "scan", "reason": "Firmware does not support TRACK; use SCAN fallback."}
+                return {
+                    "started": False,
+                    "fallback": "scan",
+                    "reason": "Firmware does not support TRACK; use SCAN fallback.",
+                }
             if self._scanning or self._tracking:
                 return {"started": False, "reason": "Receiver is busy scanning or tracking."}
             self._track_bssid = clean_bssid
@@ -473,7 +572,10 @@ class V2Driver:
     def pipeline_snapshot(self, selected_bssid: str | None = None) -> dict[str, object]:
         with self._lock:
             key = str(selected_bssid or "").strip().upper().replace("-", ":")
-            selected_record = dict(self._bssid_store[key]) if key and key in self._bssid_store else None
+            if key and key in self._bssid_store:
+                selected_record = dict(self._bssid_store[key])
+            else:
+                selected_record = None
             matched = selected_record is not None
             return {
                 "last_cmd": self.last_cmd,
@@ -514,6 +616,10 @@ class V2Driver:
         if self._scanning and self._scan_command_sent_at != _NEVER:
             return  # single writer queue: wait for active SCAN to finish
         if self._track_command_sent_at == _NEVER:
+            if self._sample_open:
+                out.append(b"ABORT\n")
+                self._sample_open = False
+                self._sample_sent_at = _NEVER
             cmd = f"TRACK,{self._track_bssid},{self._track_channel},{self._track_count}"
             out.append(f"{cmd}\n".encode())
             self.last_cmd = cmd
@@ -531,6 +637,10 @@ class V2Driver:
         if self._tracking and self._track_command_sent_at != _NEVER:
             return  # single writer queue: wait for active TRACK to finish
         if self._scan_command_sent_at == _NEVER:
+            if self._sample_open:
+                out.append(b"ABORT\n")
+                self._sample_open = False
+                self._sample_sent_at = _NEVER
             out.append(b"SCAN\n")
             self.last_cmd = "SCAN"
             self.last_cmd_at = time.time()
@@ -544,6 +654,9 @@ class V2Driver:
                 "It may be busy; try again."
             )
 
+    # [RX SCHEDULER]
+    # Decides which commands to send to the RX board: polls STATUS every 1s, sends
+    # SOURCE/CH on mismatch, sends ABORT before SCAN/TRACK, and requests SAMPLE windows.
     def commands(self, now: float) -> list[bytes]:
         """Commands to write now, in order. Empty when the board is not v2."""
         with self._lock:
@@ -574,13 +687,23 @@ class V2Driver:
                 return out
 
             source = self.source
+            if self.desired_source is not None and source != self.desired_source:
+                # Wait for source switch confirmation before requesting samples or streaming.
+                if self._stream_on:
+                    self._stream_on = False
+                    out.append(b"STREAM 0\n")
+                return out
             if source == SOURCE_AP:
                 if self._stream_on:
                     self._stream_on = False
                     out.append(b"STREAM 0\n")
                 packets, timeout_ms = AP_SAMPLE_PACKETS, AP_SAMPLE_TIMEOUT_MS
             else:
-                if source == SOURCE_ESPNOW and not self._stream_on:
+                if (
+                    source == SOURCE_ESPNOW
+                    and not self._stream_on
+                    and (self.desired_source is None or self.desired_source == SOURCE_ESPNOW)
+                ):
                     self._stream_on = True
                     out.append(b"STREAM 1\n")
                 packets, timeout_ms = LINK_SAMPLE_PACKETS, LINK_SAMPLE_TIMEOUT_MS

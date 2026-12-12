@@ -145,7 +145,7 @@
           <div class="r-row2">
             <label class="r-field">
               <span class="r-label">Channel (1–13)</span>
-              <input class="r-input" id="tx-channel" type="number" min="1" max="13" step="1" value="6">
+              <input class="r-input" id="tx-channel" type="number" min="1" max="13" step="1" value="1">
             </label>
             <label class="r-field">
               <span class="r-label">TX power (dBm)</span>
@@ -480,37 +480,117 @@
   </aside>
 
   <!-- ============ CENTRE: room and heatmap ============ -->
-  <section class="r-map-area" aria-label="Room map">
-    <div class="r-map-head">
-      <div>
-        <h2 id="map-title">Room map</h2>
-        <p class="r-muted" id="map-sub">Connect, pick a network and set the room. The map fills as you record.</p>
-      </div>
-      <div class="r-map-actions">
-        <div class="r-view-toggle" id="view-toggle" role="group" aria-label="Map view">
-          <button class="r-view-btn is-active" id="view-2d" type="button" data-view="2d" aria-pressed="true">2D</button>
-          <button class="r-view-btn" id="view-3d" type="button" data-view="3d" aria-pressed="false">3D</button>
+  <section class="r-map-area" aria-label="Workspace">
+    <div class="r-centre-tabs" id="centre-tabs" role="tablist" aria-label="Views">
+      <button class="r-centre-tab is-active" id="tab-btn-map" type="button" role="tab" aria-selected="true" data-main-tab="map">Room map</button>
+      <button class="r-centre-tab" id="tab-btn-wifi" type="button" role="tab" aria-selected="false" data-main-tab="wifi">Wi-Fi networks</button>
+      <button class="r-centre-tab" id="tab-btn-devices" type="button" role="tab" aria-selected="false" data-main-tab="devices">Connected devices</button>
+    </div>
+
+    <div id="map-tab-pane" role="tabpanel" aria-labelledby="tab-btn-map">
+      <div class="r-map-head">
+        <div>
+          <h2 id="map-title">Room map</h2>
+          <p class="r-muted" id="map-sub">Connect, pick a network and set the room. The map fills as you record.</p>
         </div>
-        <button class="r-btn r-btn-sm" id="reset-3d-btn" type="button" hidden>Reset view</button>
-        <div class="r-badge" id="sim-badge" hidden>SIMULATED</div>
+        <div class="r-map-actions">
+          <div class="r-view-toggle" id="view-toggle" role="group" aria-label="Map view">
+            <button class="r-view-btn is-active" id="view-2d" type="button" data-view="2d" aria-pressed="true">2D</button>
+            <button class="r-view-btn" id="view-3d" type="button" data-view="3d" aria-pressed="false">3D</button>
+          </div>
+          <button class="r-btn r-btn-sm" id="reset-3d-btn" type="button" hidden>Reset view</button>
+          <div class="r-badge" id="sim-badge" hidden>SIMULATED</div>
+        </div>
+      </div>
+      <div class="r-canvas-wrap" id="canvas-wrap">
+        <canvas id="map-canvas" aria-label="Room grid with signal heatmap"></canvas>
+        <button class="r-router-chip" id="router-devices-chip" type="button" hidden>0 devices connected</button>
+        <div class="r-map-empty" id="map-empty">Set the room size in step 3 to draw the grid.</div>
+        <div class="r-map-loading" id="map-loading" hidden><span class="r-spinner"></span><span>Rendering 3D surface…</span></div>
+        <div class="r-tooltip" id="map-tooltip" hidden></div>
+      </div>
+      <div class="r-legend">
+        <div class="r-scale" id="legend-scale"></div>
+        <div class="r-scale-labels"><span>−90</span><span>−80</span><span>−70</span><span>−60</span><span>−50</span><span>−40 dBm</span></div>
+        <div class="r-legend-words">
+          <span><i class="r-swatch sw-poor"></i>Poor <em>&lt; −85</em></span>
+          <span><i class="r-swatch sw-weak"></i>Weak <em>−85…−75</em></span>
+          <span><i class="r-swatch sw-fair"></i>Fair <em>−75…−65</em></span>
+          <span><i class="r-swatch sw-good"></i>Good <em>−65…−55</em></span>
+          <span><i class="r-swatch sw-excellent"></i>Excellent <em>≥ −55</em></span>
+          <span id="legend-mode-badge" class="r-badge" hidden>Relative colours</span>
+        </div>
       </div>
     </div>
-    <div class="r-canvas-wrap" id="canvas-wrap">
-      <canvas id="map-canvas" aria-label="Room grid with signal heatmap"></canvas>
-      <div class="r-map-empty" id="map-empty">Set the room size in step 3 to draw the grid.</div>
-      <div class="r-map-loading" id="map-loading" hidden><span class="r-spinner"></span><span>Rendering 3D surface…</span></div>
-      <div class="r-tooltip" id="map-tooltip" hidden></div>
+
+    <div id="wifi-tab-pane" role="tabpanel" aria-labelledby="tab-btn-wifi" hidden>
+      <div class="r-map-head">
+        <div>
+          <h2>Wi-Fi networks</h2>
+          <p class="r-muted">Select a network to map and mark networks you own as Mine to view connected devices.</p>
+        </div>
+        <div class="r-map-actions">
+          <button class="r-btn r-primary r-btn-sm" id="wifi-tab-scan-btn" type="button">Scan Wi-Fi</button>
+        </div>
+      </div>
+      <div class="r-table-wrap">
+        <table class="r-table" aria-label="Discovered Wi-Fi networks">
+          <thead>
+            <tr>
+              <th>Network</th>
+              <th>Channel</th>
+              <th>Signal</th>
+              <th>Security</th>
+              <th>Mine</th>
+            </tr>
+          </thead>
+          <tbody id="wifi-tab-rows">
+            <tr><td colspan="5" class="r-muted">Press Scan Wi-Fi in Step 2 or above to list nearby networks.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
-    <div class="r-legend">
-      <div class="r-scale" id="legend-scale"></div>
-      <div class="r-scale-labels"><span>−90</span><span>−80</span><span>−70</span><span>−60</span><span>−50</span><span>−40 dBm</span></div>
-      <div class="r-legend-words">
-        <span><i class="r-swatch sw-poor"></i>Poor <em>&lt; −85</em></span>
-        <span><i class="r-swatch sw-weak"></i>Weak <em>−85…−75</em></span>
-        <span><i class="r-swatch sw-fair"></i>Fair <em>−75…−65</em></span>
-        <span><i class="r-swatch sw-good"></i>Good <em>−65…−55</em></span>
-        <span><i class="r-swatch sw-excellent"></i>Excellent <em>≥ −55</em></span>
-        <span id="legend-mode-badge" class="r-badge" hidden>Relative colours</span>
+
+    <div id="devices-tab-pane" role="tabpanel" aria-labelledby="tab-btn-devices" hidden>
+      <div class="r-map-head">
+        <div>
+          <h2 id="cd-header">Connected devices</h2>
+          <p class="r-muted" id="cd-sub">Lists devices currently visible on your local network. ESP32 boards will not appear here because they are not connected to the router.</p>
+        </div>
+        <div class="r-map-actions">
+          <a class="r-btn r-btn-sm" id="cd-router-link" href="http://192.168.1.1" target="_blank" rel="noopener noreferrer" hidden>Open router page</a>
+        </div>
+      </div>
+
+      <div class="r-cd-controls">
+        <button class="r-btn r-primary r-btn-sm" id="cd-find-btn" type="button">Find devices</button>
+        <label class="r-cd-toggle"><input type="checkbox" id="cd-autorefresh"> Auto-refresh every 30 s</label>
+        <label class="r-cd-toggle"><input type="checkbox" id="cd-full-mac"> Show full MAC</label>
+        <button class="r-btn r-btn-sm" id="cd-export-btn" type="button">Export CSV</button>
+      </div>
+
+      <div id="cd-progress-wrap" class="r-cd-progress-wrap" hidden>
+        <div class="r-record-progress"><span id="cd-progress-bar"></span></div>
+        <p class="r-muted r-small" id="cd-progress-text">Scanning your network…</p>
+      </div>
+
+      <p class="r-msg" id="cd-status-msg" hidden></p>
+
+      <div class="r-table-wrap" id="cd-table-wrap">
+        <table class="r-table" aria-label="Connected devices">
+          <thead>
+            <tr>
+              <th>Device</th>
+              <th>IP</th>
+              <th>MAC</th>
+              <th>Status</th>
+              <th>Last seen</th>
+            </tr>
+          </thead>
+          <tbody id="cd-rows">
+            <tr><td colspan="5" class="r-muted">Select a network marked Mine and press Find devices.</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -519,7 +599,11 @@
   <aside class="r-live" aria-label="Live signal">
     <div class="r-card r-signal-card">
       <span class="r-card-label">Live signal</span>
-      <div class="r-big" id="live-rssi">—<small>dBm</small></div>
+      <div class="r-row" style="align-items:baseline;justify-content:space-between;gap:8px">
+        <div class="r-big" id="live-rssi">—<small>dBm</small></div>
+        <button class="r-btn r-small" id="check-reading-btn" type="button">Check Reading</button>
+      </div>
+      <p class="r-msg" id="check-reading-result" hidden></p>
       <div class="r-live-sub">
         <span class="r-quality" id="live-quality">Waiting for signal…</span>
         <span class="r-muted r-small" id="live-spread"></span>

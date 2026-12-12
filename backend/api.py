@@ -18,10 +18,18 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend import backup, contracts, export_v6, shapes, sketch, wifi_networks
+from backend import (
+    backup,
+    connected_devices,
+    contracts,
+    export_v6,
+    shapes,
+    sketch,
+    wifi_networks,
+)
 from backend import devices as serial_devices
 from backend import heatmap as heatmap_mod
 from backend import plan as plan_mod
@@ -30,6 +38,7 @@ from backend.config import PROJECT_ROOT, AppConfig, get_config
 from backend.devices import DeviceTable
 from backend.lines import LineParser, normalise_mac
 from backend.schemas import (
+    ConnectedDevicesScanRequest,
     DeviceSelectRequest,
     GridRequest,
     ImpairmentRequest,
@@ -114,6 +123,10 @@ class Runtime:
             auto_scan_s=config.wifi_panel.auto_scan_s,
             store=self.store,
         )
+        self.connected_devices = connected_devices.ConnectedDevicesService(
+            store=self.store,
+            wifi_service=self.wifi_networks,
+        )
         # A saved v2 source is the user's choice: restore it on every start.
         saved_source = self._load_v2_source()
         if saved_source is not None:
@@ -143,6 +156,9 @@ class Runtime:
             return None
         return stored if isinstance(stored, dict) and stored.get("mode") else None
 
+    # [SOURCE SWITCH]
+    # Validates user choice (AP with BSSID+channel, or ESPNOW with optional channel),
+    # configures V2Driver, clears old RSSI readings, and saves the choice to SQLite.
     def _apply_v2_source(self, payload: dict[str, Any], *, persist: bool = True) -> dict[str, Any]:
         mode = str(payload.get("mode", "")).strip().upper()
         if mode not in ("AP", "ESPNOW"):
@@ -162,11 +178,19 @@ class Runtime:
                 ) from error
             if not 1 <= clean_channel <= 14:
                 raise ValueError("The router channel must be between 1 and 14.")
+        elif channel is not None and str(channel).strip() != "":
+            try:
+                clean_channel = int(channel)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as error:
+                raise ValueError("The TX channel must be between 1 and 14.") from error
+            if not 1 <= clean_channel <= 14:
+                raise ValueError("The TX channel must be between 1 and 14.")
         if self.reader is None:
             raise ValueError("The source control needs the live hardware, not Demo mode.")
         snapshot = self.reader.v2_set_source(mode, clean_bssid, clean_channel)
+        self.state.clear_live_readings()
         self.state.set_measure_mode("router" if mode == "AP" else "link")
-        self.state.v2_source = dict(snapshot)
+        self.state.sync_v2_source(snapshot)
         record = {
             "mode": mode,
             "bssid": snapshot.get("desired_bssid"),
@@ -198,6 +222,8 @@ class Runtime:
 
     async def _ingest_serial_lines(self, items: list, port: str) -> None:
         now = time.monotonic()
+        if self.reader is not None:
+            self.state.sync_v2_source(self.reader.v2_source_snapshot())
         self.state.ingest_summaries(items, now, port=port)
         if self.reader is not None:
             self.state.set_debug(self.reader.debug_snapshot(now))
@@ -205,6 +231,7 @@ class Runtime:
     async def _handle_serial_disconnect(self, error: str | None) -> None:
         self.state.mark_serial_disconnected(error)
         if self.reader is not None:
+            self.state.sync_v2_source(self.reader.v2_source_snapshot())
             self.state.set_debug(self.reader.debug_snapshot(time.monotonic()))
 
     async def _handle_serial_scan(self, scan: dict[str, Any]) -> None:
@@ -632,7 +659,14 @@ def create_app(
     def v2_track_view() -> dict[str, Any]:
         runtime = runtime_of(app)
         if runtime.reader is None:
-            return {"tracking": False, "samples": [], "misses": [], "received": 0, "missed": 0, "error": None}
+            return {
+                "tracking": False,
+                "samples": [],
+                "misses": [],
+                "received": 0,
+                "missed": 0,
+                "error": None,
+            }
         return runtime.reader.v2_track_snapshot()
 
     @app.get("/api/rawlog")
@@ -668,8 +702,8 @@ def create_app(
         raw = runtime.reader.raw_log_snapshot()
         pipe = runtime.reader.v2_pipeline_snapshot(key)
         filtered = [
-            l for l in (raw.get("lines") or [])
-            if not key or key in str(l.get("raw", "")).upper()
+            entry for entry in (raw.get("lines") or [])
+            if not key or key in str(entry.get("raw", "")).upper()
         ]
         return {
             "available": True,
@@ -743,6 +777,64 @@ def create_app(
         runtime = runtime_of(app)
         runtime._wifi_auto_scan = bool(payload.get("enabled", True))
         return {"enabled": runtime._wifi_auto_scan}
+
+    # -- Connected devices tab -------------------------------------------- #
+
+    @app.get("/api/connected-devices")
+    def connected_devices_snapshot(
+        ssid: str | None = None,
+        bssid: str | None = None,
+        full_mac: bool = False,
+    ) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        survey_id = survey_of(app).active_survey_id
+        snap = runtime.connected_devices.snapshot(
+            survey_id=survey_id,
+            ssid=ssid,
+            bssid=bssid,
+            full_mac=full_mac,
+        )
+        snap["progress"] = runtime.connected_devices.progress()
+        return snap
+
+    @app.post("/api/connected-devices/scan")
+    async def connected_devices_scan(
+        payload: ConnectedDevicesScanRequest,
+    ) -> dict[str, Any]:
+        runtime = runtime_of(app)
+        survey_id = survey_of(app).active_survey_id
+        return await asyncio.to_thread(
+            runtime.connected_devices.scan,
+            survey_id=survey_id,
+            ssid=payload.ssid,
+            bssid=payload.bssid,
+            full_mac=payload.full_mac,
+        )
+
+    @app.get("/api/connected-devices/progress")
+    def connected_devices_progress() -> dict[str, Any]:
+        runtime = runtime_of(app)
+        return runtime.connected_devices.progress()
+
+    @app.get("/api/connected-devices/export")
+    def connected_devices_export(
+        ssid: str | None = None,
+        bssid: str | None = None,
+        full_mac: bool = False,
+    ) -> PlainTextResponse:
+        runtime = runtime_of(app)
+        survey_id = survey_of(app).active_survey_id
+        csv_text = runtime.connected_devices.export_csv(
+            survey_id=survey_id,
+            ssid=ssid,
+            bssid=bssid,
+            full_mac=full_mac,
+        )
+        return PlainTextResponse(
+            csv_text,
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="connected-devices.csv"'},
+        )
 
     # -- room -------------------------------------------------------------- #
 

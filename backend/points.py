@@ -33,6 +33,9 @@ def iso_from_epoch(epoch_s: float) -> str:
     )
 
 
+# [POINT RECORDER]
+# Opens a timed window when the user clicks Record on the map, discards initial
+# settling samples, and computes the spot's median RSSI, std dev, and loss %.
 @dataclass
 class PointRecorder:
     """One active recording: discards the first seconds, then collects RSSI."""

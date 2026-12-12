@@ -24,6 +24,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# [ENTRY POINT]
+# Reads CLI args (--simulate, --host, --port), builds the FastAPI app via
+# create_app(), and starts the Uvicorn web server on http://127.0.0.1:8000.
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(levelname)s %(name)s: %(message)s")

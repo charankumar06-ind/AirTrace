@@ -82,6 +82,10 @@ const state = {
   estimator: null,
   live: { rssi: null, raw: null, channel: null, lastFreshAt: 0, misses: 0, band: null, bandAt: 0, lastRenderAt: 0 },
   liveHistory: [], // { ts, rssi }
+  sourceConfirmed: false,
+  noSignal: false,
+  sourceReason: "",
+  lastBootCount: 0,
   firmwareVersion: null,
   mixedSources: false,
   rawLogTimer: null,
@@ -94,6 +98,20 @@ const state = {
   wsTimer: null,
   demoLiveTimer: null,
   statusFix: null,
+  centreTab: "map", // "map" | "wifi" | "devices"
+  mineKeys: new Set(),
+  wifiRows: [],
+  connectedDevices: {
+    onlineCount: null,
+    gateway: null,
+    devices: [],
+    state: "idle",
+    message: "",
+    allowed: false,
+    scanning: false,
+    autoRefreshTimer: null,
+    progressTimer: null,
+  },
 };
 
 const surface3d = createSurface3D();
@@ -132,9 +150,32 @@ function clamp(value, low, high) {
   return Math.max(low, Math.min(high, value));
 }
 
+// [SIGNAL BANDS & PCT]
+// Maps live dBm to human bands (Excellent >= -55, Good -55..-65, Fair -65..-75,
+// Weak -75..-85, Poor < -85) and percentage = clamp(2 * (dBm + 100), 0, 100).
 function qualityFor(dbm) {
-  if (dbm === null || dbm === undefined) return null;
-  return BANDS.find((band) => dbm > band.min && dbm <= band.max) || BANDS[0];
+  if (dbm === null || dbm === undefined || !Number.isFinite(Number(dbm))) return null;
+  const v = Number(dbm);
+  if (v >= -55) return BANDS[4]; // Excellent
+  if (v >= -65) return BANDS[3]; // Good
+  if (v >= -75) return BANDS[2]; // Fair
+  if (v >= -85) return BANDS[1]; // Weak
+  return BANDS[0]; // Poor
+}
+
+function signalPct(dbm) {
+  if (dbm === null || dbm === undefined || !Number.isFinite(Number(dbm))) return null;
+  return clamp(Math.round(2 * (Number(dbm) + 100)), 0, 100);
+}
+
+function clearLiveState() {
+  state.live.rssi = null;
+  state.live.raw = null;
+  state.live.lastFreshAt = 0;
+  state.live.misses = 0;
+  state.live.band = null;
+  state.liveHistory = [];
+  state.noSignal = false;
 }
 
 function toast(message, kind = "") {
@@ -253,7 +294,8 @@ function renderSteps() {
   setNeed("need-3", "Type a length and a width of at least 1 m.", state.step === 3 && !stepValid(3));
   setNeed("need-4", "Record at least 3 points. Then you can export.", state.step === 4 && state.points.length < 3);
 
-  $("record-btn").disabled = state.recording || !state.selected;
+  const sourceBlocked = !state.demo && (state.sourceKind === "board" || state.sourceKind === "tx") && !state.sourceConfirmed;
+  $("record-btn").disabled = state.recording || !state.selected || sourceBlocked;
 
   $("map-sub").textContent = state.network
     ? `${state.network.ssid || "(hidden network)"} · channel ${state.network.channel ?? "—"} · ${state.room.length.toFixed(1)} × ${state.room.width.toFixed(1)} m`
@@ -489,21 +531,23 @@ async function activateTxSource() {
   }
 
   setStatus("busy", "Switching ESP32 to TX link mode…", `Channel ${ch} · ${pwr} dBm`);
+  clearLiveState();
+  state.sourceConfirmed = false;
+  state.sourceReason = "Configuring selected source";
   try {
-    await api("/api/source/v2", { method: "POST", body: JSON.stringify({ mode: "ESPNOW" }) });
+    await api("/api/source/v2", { method: "POST", body: JSON.stringify({ mode: "ESPNOW", channel: ch }) });
     await api("/api/tx/v2", { method: "POST", body: JSON.stringify({ command: `CH ${ch}` }) }).catch(() => null);
     await api("/api/tx/v2", { method: "POST", body: JSON.stringify({ command: `PWR ${pwr}` }) }).catch(() => null);
     state.txConfig.active = true;
     state.sourceKind = "tx";
     state.network = { ssid: `ESP32-TX (ch ${ch})`, bssid: "esp32:tx:beacon", channel: ch, rssi: null };
-    setMsg("tx-msg", `ESP32 TX active on channel ${ch} (${pwr} dBm).`, "is-ok");
-    setStatus("ok", "ESP32 TX ready", `Channel ${ch} · ${pwr} dBm`);
+    setMsg("tx-msg", `ESP32 TX requested on channel ${ch} (${pwr} dBm). Waiting for RX confirmation…`, "is-ok");
   } catch (error) {
     state.txConfig.active = false;
     setMsg("tx-msg", `Could not switch to ESP32 TX: ${error.message}`, "is-error");
     setStatus("error", "TX setup failed", error.message);
   }
-  renderLive();
+  renderLive({ force: true });
   renderSteps();
 }
 
@@ -667,29 +711,105 @@ function onSuggestPoint() {
 }
 
 function renderNetworks(networks) {
+  state.wifiRows = networks.slice();
   const list = $("wifi-list");
-  if (!networks.length) {
-    list.innerHTML = "";
-    return;
-  }
   const sorted = networks.slice().sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
-  list.innerHTML = sorted
-    .map(
-      (net) => {
+  if (!sorted.length) {
+    list.innerHTML = "";
+    list.dataset.rows = "[]";
+  } else {
+    list.innerHTML = sorted
+      .map((net) => {
         const bUp = normBssid(net.bssid);
         const active = normBssid(state.network?.bssid) === bUp;
+        const sec = net.security || net.auth || "";
+        const isMine = isNetworkMine(net.ssid, bUp);
         return `<button class="r-net${active ? " is-active" : ""}" type="button" data-bssid="${escapeHtml(bUp)}">
-        <span class="r-net-name">${escapeHtml(net.ssid || "(hidden network)")}</span>
+        <span class="r-net-name">${escapeHtml(net.ssid || "(hidden)")}${isMine ? '<span class="r-net-mine-badge">Mine</span>' : ""}</span>
         <span class="r-net-signal">
           <span class="r-bars">${barsFor(net.rssi ?? -100)}</span>
           <span class="r-net-dbm">${net.rssi ?? "—"} dBm</span>
         </span>
-        <span class="r-net-meta">Channel ${net.channel ?? "—"}${net.band ? ` · ${escapeHtml(net.band)}` : ""}${net.approximate ? " · laptop estimate" : ""}</span>
+        <span class="r-net-meta">${escapeHtml(bUp)} · Ch ${net.channel ?? "—"}${sec ? ` · ${escapeHtml(sec)}` : ""}${net.band ? ` · ${escapeHtml(net.band)}` : ""}${net.approximate ? " · laptop estimate" : ""}</span>
       </button>`;
-      },
-    )
+      })
+      .join("");
+    list.dataset.rows = JSON.stringify(sorted);
+  }
+  renderWifiTabTable(sorted);
+}
+
+function mineKeyFor(ssid, bssid) {
+  return `${ssid || ""}|${String(bssid || "").trim().toLowerCase()}`;
+}
+
+function isNetworkMine(ssid, bssid) {
+  if (!bssid) return false;
+  const norm = String(bssid).trim().toLowerCase();
+  if (state.mineKeys.has(mineKeyFor(ssid, norm))) return true;
+  for (const key of state.mineKeys) {
+    if (key.endsWith(`|${norm}`)) return true;
+  }
+  return false;
+}
+
+function renderWifiTabTable(sorted) {
+  const tbody = $("wifi-tab-rows");
+  if (!tbody) return;
+  if (!sorted.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="r-muted">Press Scan Wi-Fi in Step 2 or above to list nearby networks.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = sorted
+    .map((net) => {
+      const bUp = normBssid(net.bssid);
+      const active = normBssid(state.network?.bssid) === bUp;
+      const isMine = isNetworkMine(net.ssid, bUp);
+      const sec = net.security || net.auth || "—";
+      return `<tr class="${active ? "is-active-row" : ""}" data-bssid="${escapeHtml(bUp)}" data-ssid="${escapeHtml(net.ssid || "")}">
+        <td><strong>${escapeHtml(net.ssid || "(hidden)")}</strong><br><span class="r-muted r-small">${escapeHtml(bUp)}</span></td>
+        <td>Ch ${net.channel ?? "—"}${net.band ? ` · ${escapeHtml(net.band)}` : ""}</td>
+        <td>${net.rssi ?? "—"} dBm</td>
+        <td>${escapeHtml(sec)}</td>
+        <td><input type="checkbox" data-mine-toggle ${isMine ? "checked" : ""} aria-label="Mark ${escapeHtml(net.ssid || bUp)} as Mine"></td>
+      </tr>`;
+    })
     .join("");
-  list.dataset.rows = JSON.stringify(sorted);
+}
+
+async function loadMineKeys() {
+  try {
+    const snap = await api("/api/wifi/networks");
+    state.mineKeys = new Set(snap.mine || []);
+    if (!state.wifiRows.length && Array.isArray(snap.networks) && snap.networks.length) {
+      const rows = snap.networks.map((row) => ({
+        ssid: row.ssid,
+        bssid: row.bssid,
+        channel: row.channel,
+        rssi: row.signal_dbm ?? null,
+        band: row.band || (row.channel > 14 ? "5 GHz" : "2.4 GHz"),
+        security: row.security,
+        approximate: row.approximate,
+        fromBoard: false,
+      }));
+      renderNetworks(rows);
+    } else if (state.wifiRows.length) {
+      renderNetworks(state.wifiRows);
+    }
+  } catch {
+    /* backend may still be starting */
+  }
+}
+
+async function setNetworkMine(ssid, bssid, mine) {
+  await api("/api/wifi/mine", {
+    method: "POST",
+    body: JSON.stringify({ ssid: ssid || "", bssid, mine: Boolean(mine) }),
+  });
+  const snap = await api("/api/wifi/networks");
+  state.mineKeys = new Set(snap.mine || []);
+  renderNetworks(state.wifiRows);
+  refreshConnectedDevices();
 }
 
 function normBssid(b) {
@@ -717,36 +837,48 @@ function networkFromEvent(event) {
 async function chooseNetwork(net) {
   state.network = { ...net, bssid: normBssid(net.bssid) };
   state.live.channel = net.channel ?? null;
+  clearLiveState();
+  state.sourceConfirmed = false;
+  state.sourceReason = "Waiting for AP confirmation";
   pipeLog("SELECT_NET", { ssid: state.network.ssid, bssid: state.network.bssid, ch: state.network.channel, fromBoard: net.fromBoard });
   renderNetworks(JSON.parse($("wifi-list").dataset.rows || "[]"));
-  renderLive();
+  renderLive({ force: true });
   renderSteps();
+  refreshConnectedDevices();
 
   if (state.demo) {
     state.sourceKind = "demo";
+    state.sourceConfirmed = true;
     setMsg("wifi-msg", `${net.ssid || "(hidden)"} selected. Simulated readings will use this name.`, "is-ok");
     return;
   }
-  if (net.fromBoard) {
-    setStatus("busy", "Sending the router to the ESP32…", `${net.bssid} · channel ${net.channel}`);
+  const canUseBoard =
+    state.connected &&
+    (net.fromBoard || (net.channel !== null && net.channel !== undefined && Number(net.channel) >= 1 && Number(net.channel) <= 14));
+  if (canUseBoard) {
+    setStatus("busy", `Measuring: ${net.ssid || "(hidden)"}`, "Waiting for AP confirmation");
     try {
       await api("/api/source/v2", {
         method: "POST",
         body: JSON.stringify({ mode: "AP", bssid: net.bssid, channel: net.channel }),
       });
       state.sourceKind = "board";
-      setMsg("wifi-msg", `${net.ssid || "(hidden)"} ready. The ESP32 now counts this router's beacons.`, "is-ok");
-      setStatus("ok", "Network ready", `${net.ssid || net.bssid} · channel ${net.channel}`);
+      setMsg("wifi-msg", `${net.ssid || "(hidden)"} selected. Waiting for RX $STATUS confirmation…`, "is-ok");
     } catch (error) {
       state.sourceKind = null;
       setMsg("wifi-msg", `The ESP32 did not accept this router: ${error.message}`, "is-error");
       setStatus("error", "Network not set", error.message, { label: "Try again", run: () => chooseNetwork(net) });
     }
+    renderLive({ force: true });
+    renderSteps();
     return;
   }
   state.sourceKind = "laptop";
+  state.sourceConfirmed = true;
   setMsg("wifi-msg", `${net.ssid || "(hidden)"} selected. Readings will come from this laptop's Wi-Fi adapter.`, "is-ok");
-  setStatus("ok", "Network ready", `${net.ssid || net.bssid} · laptop scan`);
+  setStatus("ok", `Measuring: ${net.ssid || net.bssid}`, "Laptop scan");
+  renderLive({ force: true });
+  renderSteps();
 }
 
 async function scanWifi() {
@@ -780,6 +912,7 @@ async function scanWifi() {
           bssid: normBssid(row.bssid),
           channel: row.channels?.[0] ?? row.channel ?? null,
           rssi: row.rssi ?? null,
+          security: row.security || row.auth || "unknown",
           band: "2.4 GHz",
           fromBoard: true,
         }));
@@ -980,7 +1113,8 @@ function pointSourceName(point) {
 
 function setRecordingUi(active, ratio = 0, text = "") {
   state.recording = active;
-  $("record-btn").disabled = active || !state.selected;
+  const sourceBlocked = !state.demo && (state.sourceKind === "board" || state.sourceKind === "tx") && !state.sourceConfirmed;
+  $("record-btn").disabled = active || !state.selected || sourceBlocked;
   $("record-progress").hidden = !active;
   $("record-bar").style.width = `${clamp(ratio, 0, 1) * 100}%`;
   if (text) setMsg("record-msg", text);
@@ -1716,9 +1850,11 @@ function drawScene(ctx, width, height, { chrome = false } = {}) {
   }
 
   // router / TX marker
+  let routerChipPos = null;
   if (txPos) {
     if (state.router.mode === "click" || state.router.mode === "coords" || state.router.mode === "inside") {
       const [rx, ry] = toPx(clamp(txPos.x, 0, state.room.length), clamp(txPos.y, 0, state.room.width));
+      routerChipPos = [rx, ry];
       ctx.beginPath();
       ctx.arc(rx, ry, chrome ? 12 : 8, 0, Math.PI * 2);
       ctx.fillStyle = accent;
@@ -1737,6 +1873,7 @@ function drawScene(ctx, width, height, { chrome = false } = {}) {
       const dy = txPos.y < 0 ? 18 : txPos.y > state.room.width ? -18 : 0;
       const ax = ex + dx;
       const ay = ey + dy;
+      routerChipPos = [ax, ay];
       ctx.save();
       ctx.strokeStyle = accent;
       ctx.lineWidth = 2.5;
@@ -1756,6 +1893,7 @@ function drawScene(ctx, width, height, { chrome = false } = {}) {
       ctx.restore();
     } else if (state.router.mode === "unknown" && txPos.estimated) {
       const [rx, ry] = toPx(clamp(txPos.x, -2, state.room.length + 2), clamp(txPos.y, -2, state.room.width + 2));
+      routerChipPos = [rx, ry];
       ctx.save();
       ctx.strokeStyle = accent;
       ctx.lineWidth = 2;
@@ -1775,6 +1913,7 @@ function drawScene(ctx, width, height, { chrome = false } = {}) {
       ctx.restore();
     }
   }
+  if (!chrome) updateRouterChip(routerChipPos, width, height);
 
   // ghost suggested point
   if (state.suggestion && !state.suggestion.done) {
@@ -2149,30 +2288,46 @@ function qualityWithHysteresis(dbm) {
   return state.live.band;
 }
 
+function selectedSourceLabel() {
+  if (state.demo) return DEMO_SOURCE;
+  if (state.sourceMode === "tx") return `ESP32 TX (ch ${state.txConfig.channel ?? 6})`;
+  return state.network?.ssid || state.network?.bssid || "Wi-Fi";
+}
+
+// [LIVE UI & STATUS]
+// Updates the live RSSI card (hides value until $STATUS confirms source, shows
+// dash on NO_SIGNAL or >2s stale) and sets the green/amber "Measuring:" status bar.
 function renderLive({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - state.live.lastRenderAt < 500) return;
   state.live.lastRenderAt = now;
 
   const ageMs = state.live.lastFreshAt ? now - state.live.lastFreshAt : Infinity;
-  const stale3s = ageMs > 3000;
-  const noSignal = state.live.misses >= 3 || (stale3s && ageMs > 9000);
-  const rssi = stale3s ? null : state.live.rssi;
+  const stale2s = ageMs > 2000;
+  const unconfirmed =
+    !state.demo &&
+    (state.sourceKind === "board" || state.sourceKind === "tx") &&
+    !state.sourceConfirmed;
+  const noSignal = !unconfirmed && (state.noSignal || state.live.misses >= 3 || (stale2s && ageMs > 9000));
+  const rssi = unconfirmed || stale2s || noSignal ? null : state.live.rssi;
 
   const rssiEl = $("live-rssi");
-  rssiEl.style.opacity = stale3s ? "0.45" : "1";
+  rssiEl.style.opacity = unconfirmed || stale2s ? "0.45" : "1";
   rssiEl.innerHTML = `${rssi === null || rssi === undefined ? "—" : Number(rssi).toFixed(1)}<small>dBm</small>`;
 
   const recentVals = state.liveHistory.slice(-10).map((p) => p.rssi);
   let spreadTxt = "";
-  if (recentVals.length >= 2 && !stale3s) {
+  if (recentVals.length >= 2 && !stale2s && !unconfirmed && !noSignal) {
     const mean = recentVals.reduce((a, b) => a + b, 0) / recentVals.length;
     const sd = Math.sqrt(recentVals.reduce((a, b) => a + (b - mean) ** 2, 0) / recentVals.length);
     spreadTxt = `± ${sd.toFixed(1)} dB`;
   }
   if ($("live-spread")) $("live-spread").textContent = spreadTxt;
   if ($("live-raw")) {
-    $("live-raw").textContent = state.live.raw !== null && !stale3s ? `Raw: ${Math.round(state.live.raw)} dBm` : "Raw: —";
+    $("live-raw").textContent =
+      state.live.raw !== null && !stale2s && !unconfirmed && !noSignal
+        ? `Raw: ${Math.round(state.live.raw)} dBm`
+        : "Raw: —";
   }
 
   $("live-network").textContent = state.network?.ssid || "—";
@@ -2193,16 +2348,37 @@ function renderLive({ force = false } = {}) {
   $("live-source").textContent = source;
 
   const band = qualityWithHysteresis(rssi);
+  const pct = signalPct(rssi);
   const quality = $("live-quality");
-  if (noSignal) {
-    quality.textContent = "No signal";
+  if (unconfirmed) {
+    quality.textContent =
+      state.sourceMode === "tx" ? "Not measuring ESP32 TX yet" : "Not measuring selected Wi-Fi yet";
+    quality.className = "r-quality";
+  } else if (noSignal) {
+    quality.textContent =
+      state.sourceMode === "tx" ? "ESP32 TX not heard at this spot" : "Wi-Fi not heard at this spot";
     quality.className = "r-quality q-poor";
-  } else if (stale3s) {
+  } else if (stale2s) {
     quality.textContent = "Waiting for signal…";
     quality.className = "r-quality";
   } else {
-    quality.textContent = band ? `${band.word} signal` : "Waiting for signal…";
+    quality.textContent = band ? `${band.word} · ${pct}%` : "Waiting for signal…";
     quality.className = `r-quality${band ? ` q-${band.key}` : ""}`;
+  }
+
+  if (!state.demo && (state.sourceKind === "board" || state.sourceKind === "tx")) {
+    const label = `Measuring: ${selectedSourceLabel()}`;
+    if (!state.connected) {
+      setStatus("busy", label, "Waiting for RX connection.");
+    } else if (unconfirmed) {
+      setStatus("busy", label, `${state.sourceReason || "Configuring selected source"}.`);
+    } else if (noSignal) {
+      setStatus("busy", label, "No signal detected.");
+    } else if (stale2s || rssi === null || rssi === undefined) {
+      setStatus("busy", label, "No recent measurements.");
+    } else {
+      setStatus("ok", label, `${Number(rssi).toFixed(0)} dBm (${band?.word || ""})`);
+    }
   }
 
   drawSparkline();
@@ -2216,6 +2392,66 @@ function renderLive({ force = false } = {}) {
   $("live-note").textContent = state.demo
     ? "Demo readings are generated in the browser. They are labelled Simulated."
     : "The number is the median of the last 10 fresh samples.";
+}
+
+async function checkReading() {
+  const out = $("check-reading-result");
+  if (!out) return;
+  out.hidden = false;
+  if (state.sourceMode === "tx") {
+    out.className = "r-msg";
+    out.textContent = "ESP32 TX mode: router scan comparison is only used in Router/Wi-Fi mode.";
+    return;
+  }
+  if (!state.network?.bssid) {
+    out.className = "r-msg is-error";
+    out.textContent = "Select a Wi-Fi network first.";
+    return;
+  }
+  const btn = $("check-reading-btn");
+  if (btn) btn.disabled = true;
+  out.className = "r-msg";
+  out.textContent = "Running fresh Wi-Fi scan to check reading…";
+  try {
+    await api("/api/source/v2/scan", { method: "POST" });
+    let scan = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await sleep(500);
+      scan = await api("/api/source/v2/scan");
+      if (!scan.scanning) break;
+    }
+    const targetBssid = normBssid(state.network.bssid);
+    const match = (scan?.rows || []).find((row) => normBssid(row.bssid) === targetBssid);
+    if (!match || match.rssi === null || match.rssi === undefined) {
+      out.className = "r-msg is-error";
+      out.textContent = "Selected network was not heard in the fresh scan.";
+      return;
+    }
+    const scanRssi = Math.round(Number(match.rssi));
+    const liveRssi =
+      state.sourceConfirmed && !state.noSignal && state.live.rssi !== null
+        ? Math.round(Number(state.live.rssi))
+        : null;
+    if (liveRssi === null) {
+      out.className = "r-msg";
+      out.textContent = `Scan says ${scanRssi} dBm; no verified live reading yet.`;
+      return;
+    }
+    const diff = Math.abs(scanRssi - liveRssi);
+    const baseText = `Scan says ${scanRssi} dBm, live reading ${liveRssi} dBm.`;
+    if (diff > 6) {
+      out.className = "r-msg is-error";
+      out.textContent = `${baseText} Significant RSSI difference detected. Check source selection and measurement accuracy.`;
+    } else {
+      out.className = "r-msg is-ok";
+      out.textContent = baseText;
+    }
+  } catch (error) {
+    out.className = "r-msg is-error";
+    out.textContent = `Check Reading failed: ${error.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -2239,20 +2475,47 @@ function connectSocket() {
       if (state.demo) return;
       try {
         const snapshot = JSON.parse(event.data);
-        const rssi = snapshot.link?.rssi;
-        if (rssi !== undefined && rssi !== null && Number(rssi) >= -95 && Number(rssi) <= -20) {
+        const link = snapshot.link || {};
+        const v2 = link.v2_source || {};
+        const bootCount = Number(v2.boot_count || 0);
+        if (bootCount > state.lastBootCount) {
+          state.lastBootCount = bootCount;
+          clearLiveState();
+        }
+        const expectedMode = state.sourceMode === "tx" ? "link" : "router";
+        const modeMatches = !link.measure_mode || link.measure_mode === expectedMode;
+        const verified = Boolean(link.source_verified) && modeMatches;
+        state.sourceConfirmed = verified;
+        state.noSignal = Boolean(link.no_signal);
+        if (v2.restarted) state.sourceReason = "RX board restarted";
+        else if (!modeMatches || (v2.reported && v2.desired && v2.reported !== v2.desired)) state.sourceReason = "Source mismatch";
+        else if (v2.desired === "AP" && !v2.status_verified) state.sourceReason = "Waiting for AP confirmation";
+        else if (!verified) state.sourceReason = "Configuring selected source";
+        else state.sourceReason = "";
+
+        const rssi = link.rssi;
+        if (verified && !state.noSignal && rssi !== undefined && rssi !== null && Number(rssi) >= -95 && Number(rssi) <= -20) {
           pushLiveSample(Number(rssi));
-        } else if (state.live.lastFreshAt > 0 && Date.now() - state.live.lastFreshAt > 3000) {
+        } else if (!verified) {
+          clearLiveState();
+        } else if (state.live.lastFreshAt > 0 && Date.now() - state.live.lastFreshAt > 2000) {
           state.live.misses = Math.min(10, state.live.misses + 1);
         }
-        state.live.channel = snapshot.link?.channel ?? state.network?.channel ?? null;
+        state.live.channel = link.channel ?? state.network?.channel ?? null;
         if (snapshot.link) {
-          const pps = snapshot.link.pps !== undefined && snapshot.link.pps !== null ? `${Number(snapshot.link.pps).toFixed(1)}/s` : "—";
-          const loss = snapshot.link.loss_pct !== undefined && snapshot.link.loss_pct !== null ? `${Number(snapshot.link.loss_pct).toFixed(0)}%` : "—";
+          const pps = link.pps !== undefined && link.pps !== null ? `${Number(link.pps).toFixed(1)}/s` : "—";
+          const loss = link.loss_pct !== undefined && link.loss_pct !== null ? `${Number(link.loss_pct).toFixed(0)}%` : "—";
           const txEl = $("tx-pkt-stats");
           if (txEl) txEl.textContent = `Packets: ${pps} · Loss: ${loss}`;
         }
+        const txMac = snapshot.devices?.selected_tx;
+        if (state.sourceMode === "tx" && verified && txMac && link.rssi !== undefined && link.rssi !== null) {
+          const ch = link.channel ?? state.txConfig.channel ?? 1;
+          state.network = { ssid: `ESP32-TX (${txMac})`, bssid: txMac, channel: ch, rssi: Number(link.rssi) };
+          setMsg("tx-msg", `ESP32 TX detected (${txMac}) on channel ${ch} · ${Math.round(Number(link.rssi))} dBm.`, "is-ok");
+        }
         renderLive();
+        renderSteps();
       } catch {
         /* ignore a bad frame */
       }
@@ -3000,6 +3263,47 @@ function wire() {
   });
   $("tx-apply-btn").addEventListener("click", activateTxSource);
   $("wifi-scan-btn").addEventListener("click", scanWifi);
+  $("wifi-tab-scan-btn")?.addEventListener("click", scanWifi);
+  $("centre-tabs")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-main-tab]");
+    if (btn) switchCentreTab(btn.dataset.mainTab);
+  });
+  $("wifi-tab-rows")?.addEventListener("change", async (event) => {
+    const box = event.target.closest("input[data-mine-toggle]");
+    if (!box) return;
+    const tr = box.closest("tr");
+    if (!tr) return;
+    try {
+      await setNetworkMine(tr.dataset.ssid, tr.dataset.bssid, box.checked);
+    } catch (error) {
+      box.checked = !box.checked;
+      toast(error.message, "error");
+    }
+  });
+  $("wifi-tab-rows")?.addEventListener("click", (event) => {
+    if (event.target.closest("input")) return;
+    const tr = event.target.closest("tr[data-bssid]");
+    if (!tr) return;
+    const target = normBssid(tr.dataset.bssid);
+    const net = state.wifiRows.find((r) => normBssid(r.bssid) === target);
+    if (net) chooseNetwork(net);
+  });
+  $("router-devices-chip")?.addEventListener("click", () => switchCentreTab("devices"));
+  $("cd-find-btn")?.addEventListener("click", () => scanConnectedDevices());
+  $("cd-full-mac")?.addEventListener("change", () => refreshConnectedDevices());
+  $("cd-export-btn")?.addEventListener("click", () => exportConnectedDevicesCsv());
+  $("cd-autorefresh")?.addEventListener("change", (event) => {
+    clearInterval(state.connectedDevices.autoRefreshTimer);
+    state.connectedDevices.autoRefreshTimer = null;
+    if (event.target.checked) {
+      state.connectedDevices.autoRefreshTimer = setInterval(() => {
+        if (state.centreTab === "devices" && !state.connectedDevices.scanning) {
+          scanConnectedDevices({ quiet: true });
+        }
+      }, 30000);
+    }
+  });
+  $("check-reading-btn")?.addEventListener("click", checkReading);
   $("wifi-list").addEventListener("click", async (event) => {
     const net = networkFromEvent(event);
     if (net) await chooseNetwork(net);
@@ -3223,6 +3527,208 @@ function wire() {
   new ResizeObserver(() => paint()).observe($("canvas-wrap"));
 }
 
+// --------------------------------------------------------------------------
+// Centre workspace tabs & Connected devices
+// --------------------------------------------------------------------------
+
+function switchCentreTab(tab) {
+  state.centreTab = tab;
+  for (const btn of document.querySelectorAll("#centre-tabs [data-main-tab]")) {
+    const active = btn.dataset.mainTab === tab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  const mapPane = $("map-tab-pane");
+  const wifiPane = $("wifi-tab-pane");
+  const devPane = $("devices-tab-pane");
+  if (mapPane) mapPane.hidden = tab !== "map";
+  if (wifiPane) wifiPane.hidden = tab !== "wifi";
+  if (devPane) devPane.hidden = tab !== "devices";
+  if (tab === "map") {
+    paint();
+  } else if (tab === "wifi") {
+    loadMineKeys();
+  } else if (tab === "devices") {
+    refreshConnectedDevices();
+  }
+}
+
+function updateRouterChip(pos, width, height) {
+  const chip = $("router-devices-chip");
+  if (!chip) return;
+  const count = state.connectedDevices.onlineCount;
+  if (!pos || !state.network || count === null || state.viewMode !== "2d" || state.centreTab !== "map") {
+    chip.hidden = true;
+    return;
+  }
+  const x = clamp(pos[0], 72, Math.max(72, width - 72));
+  const y = clamp(pos[1], 36, Math.max(36, height - 16));
+  chip.style.left = `${x}px`;
+  chip.style.top = `${y}px`;
+  chip.textContent = `${count} ${count === 1 ? "device" : "devices"} connected`;
+  chip.hidden = false;
+}
+
+function connectedQueryParams() {
+  const params = new URLSearchParams();
+  if (state.network?.ssid) params.set("ssid", state.network.ssid);
+  if (state.network?.bssid) params.set("bssid", state.network.bssid);
+  if ($("cd-full-mac")?.checked) params.set("full_mac", "true");
+  return params.toString();
+}
+
+function renderConnectedDevices(data) {
+  const header = $("cd-header");
+  const msgEl = $("cd-status-msg");
+  const rowsEl = $("cd-rows");
+  const routerLink = $("cd-router-link");
+  const findBtn = $("cd-find-btn");
+  const exportBtn = $("cd-export-btn");
+  if (!header || !rowsEl) return;
+
+  const ssidLabel = data.ssid || state.network?.ssid || "No router selected";
+  const bssidLabel = data.bssid || state.network?.bssid || "";
+  const onlineCount = data.online_count ?? 0;
+
+  if (!state.network) {
+    header.textContent = "Connected devices";
+  } else {
+    const idText = bssidLabel ? `${ssidLabel} (${bssidLabel})` : ssidLabel;
+    header.textContent = `Router: ${idText} - ${onlineCount} ${onlineCount === 1 ? "device" : "devices"} online`;
+  }
+
+  state.connectedDevices.onlineCount = data.allowed && (data.state === "ok" || data.state === "empty" || data.state === "ready")
+    ? onlineCount
+    : null;
+  state.connectedDevices.gateway = data.gateway || null;
+  state.connectedDevices.devices = data.devices || [];
+
+  if (routerLink) {
+    if (data.gateway) {
+      routerLink.href = `http://${data.gateway}`;
+      routerLink.hidden = false;
+    } else {
+      routerLink.hidden = true;
+    }
+  }
+
+  if (findBtn) findBtn.disabled = !data.allowed || state.connectedDevices.scanning;
+  if (exportBtn) exportBtn.disabled = !data.allowed || !(data.devices && data.devices.length);
+
+  if (msgEl) {
+    if (data.message) {
+      msgEl.textContent = data.message;
+      msgEl.hidden = false;
+      msgEl.className = `r-msg ${data.allowed && (data.state === "ok" || data.state === "empty") ? "" : "is-warn"}`;
+    } else {
+      msgEl.hidden = true;
+    }
+  }
+
+  const devices = data.devices || [];
+  if (!devices.length) {
+    const fallback = !state.network
+      ? "Select a Wi-Fi network in Step 2 or the Wi-Fi networks tab."
+      : !data.allowed
+        ? "Mark this network as Mine to list its devices."
+        : "Press Find devices to check who is on this network.";
+    rowsEl.innerHTML = `<tr><td colspan="5" class="r-muted">${escapeHtml(fallback)}</td></tr>`;
+  } else {
+    rowsEl.innerHTML = devices
+      .map((dev) => {
+        const pills = [];
+        if (dev.is_router) pills.push('<span class="r-pill is-role">Router</span>');
+        if (dev.is_this_laptop) pills.push('<span class="r-pill is-role">This laptop</span>');
+        if (dev.private_address) pills.push('<span class="r-pill">Private address</span>');
+        const statusCls = dev.status === "Online" ? "is-online" : "is-offline";
+        const lastSeen = dev.last_seen ? new Date(dev.last_seen).toLocaleTimeString() : "—";
+        return `<tr>
+          <td><strong>${escapeHtml(dev.device)}</strong>${pills.length ? " " + pills.join(" ") : ""}</td>
+          <td><code>${escapeHtml(dev.ip)}</code></td>
+          <td><code>${escapeHtml(dev.mac)}</code></td>
+          <td><span class="r-pill ${statusCls}">${escapeHtml(dev.status)}</span></td>
+          <td class="r-muted r-small">${escapeHtml(lastSeen)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  if (state.centreTab === "map") paint();
+}
+
+async function refreshConnectedDevices() {
+  if (!state.network) {
+    renderConnectedDevices({
+      allowed: false,
+      state: "no_network",
+      message: "Select a Wi-Fi network first.",
+      online_count: 0,
+      devices: [],
+    });
+    return;
+  }
+  try {
+    const data = await api(`/api/connected-devices?${connectedQueryParams()}`);
+    renderConnectedDevices(data);
+  } catch (error) {
+    setMsg("cd-status-msg", error.message, "is-error");
+  }
+}
+
+async function scanConnectedDevices({ quiet = false } = {}) {
+  if (!state.network || state.connectedDevices.scanning) return;
+  state.connectedDevices.scanning = true;
+  const progWrap = $("cd-progress-wrap");
+  const progBar = $("cd-progress-bar");
+  const progText = $("cd-progress-text");
+  if ($("cd-find-btn")) $("cd-find-btn").disabled = true;
+  if (progWrap) progWrap.hidden = false;
+  if (progBar) progBar.style.width = "10%";
+  if (progText) progText.textContent = "Scanning your network…";
+
+  clearInterval(state.connectedDevices.progressTimer);
+  state.connectedDevices.progressTimer = setInterval(async () => {
+    try {
+      const p = await api("/api/connected-devices/progress");
+      if (p.total > 0 && progBar) {
+        const pct = Math.min(100, Math.max(8, Math.round((p.done / p.total) * 100)));
+        progBar.style.width = `${pct}%`;
+      }
+    } catch {
+      /* ignore */
+    }
+  }, 350);
+
+  try {
+    const data = await api("/api/connected-devices/scan", {
+      method: "POST",
+      body: JSON.stringify({
+        ssid: state.network.ssid || null,
+        bssid: state.network.bssid || null,
+        full_mac: Boolean($("cd-full-mac")?.checked),
+      }),
+    });
+    if (progBar) progBar.style.width = "100%";
+    renderConnectedDevices(data);
+    if (!quiet && data.allowed && (data.state === "ok" || data.state === "empty")) {
+      toast(`Found ${data.online_count} online device(s).`, "ok");
+    }
+  } catch (error) {
+    if (!quiet) toast(error.message, "error");
+  } finally {
+    clearInterval(state.connectedDevices.progressTimer);
+    state.connectedDevices.progressTimer = null;
+    state.connectedDevices.scanning = false;
+    if (progWrap) progWrap.hidden = true;
+    if ($("cd-find-btn")) $("cd-find-btn").disabled = false;
+  }
+}
+
+function exportConnectedDevicesCsv() {
+  if (!state.network) return;
+  window.location.href = `/api/connected-devices/export?${connectedQueryParams()}`;
+}
+
 async function init() {
   wire();
   applySettingsToInputs();
@@ -3246,6 +3752,7 @@ async function init() {
     );
   }
   updateExportButtons();
+  loadMineKeys();
   try {
     if (localStorage.getItem(AUTOSAVE_KEY)) $("recover-btn").hidden = false;
   } catch {

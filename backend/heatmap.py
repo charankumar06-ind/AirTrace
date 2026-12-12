@@ -283,6 +283,9 @@ def _collinear(points: np.ndarray) -> bool:
 # -- interpolation primitives ---------------------------------------------- #
 
 
+# [INTERPOLATION]
+# Spatial math kernels: Inverse-Distance Weighting (IDW), k-NN, Thin-Plate
+# Spline RBF, and scikit-learn Gaussian Process (which also gives uncertainty).
 def _idw(
     train_xy: np.ndarray, train_v: np.ndarray, query: np.ndarray, power: float = 2.0
 ) -> np.ndarray:
@@ -528,6 +531,9 @@ def _cell_indices(
     return out
 
 
+# [HEATMAP ENGINE]
+# Generates a 2D signal grid inside the room polygon (masking walls/gaps).
+# In "auto" mode, runs leave-one-out cross-validation and picks the lowest-RMSE model.
 def compute(
     points: list[dict[str, Any]],
     plan: RoomPlan | None,

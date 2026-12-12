@@ -195,6 +195,12 @@ class WifiAlertAckRequest(_Strict):
     id: str
 
 
+class ConnectedDevicesScanRequest(_Strict):
+    ssid: str | None = None
+    bssid: str | None = None
+    full_mac: bool = False
+
+
 # -- snapshot --------------------------------------------------------------- #
 
 REQUIRED_SNAPSHOT_KEYS = (

@@ -88,6 +88,8 @@ class RuntimeState:
         self.measure_mode: str = "link"
         #: The v2 board's source handshake, filled by the API layer.
         self.v2_source: dict[str, Any] = {}
+        self._last_boot_count: int = 0
+        self._last_router_no_signal: bool = False
 
         # v4 protocol: the TX status line, both live adapters and the laptop scan.
         self.tx_monitor: sources.TxMonitor = sources.TxMonitor()
@@ -161,6 +163,9 @@ class RuntimeState:
 
     # -- ingest ----------------------------------------------------------- #
 
+    # [SOURCE ISOLATION]
+    # Routes parsed records into RouterProbeAdapter or EspNowLinkAdapter. Enforces strict
+    # separation: Router mode rejects ESP-NOW/wrong-BSSID; ESP32 TX mode rejects AP data.
     def ingest_summaries(self, items: list[object], now: float, *, port: str | None = None) -> None:
         """Ingest parsed HELLO / P / S records using computer arrival time ``now``."""
         if self._started_t is None:
@@ -194,14 +199,20 @@ class RuntimeState:
             elif isinstance(item, ErrorLine):
                 self.devices.observe_error(item, now)
             elif isinstance(item, RouterWindow):
-                # ROUTER mode: one weighted window, never a count=0 window.
-                # A v2 ESPNOW sample counts the gaps the receiver measured
-                # itself, so the loss basis follows the source mode.
-                basis = (
-                    "link sequence numbers measured by the RX"
-                    if item.source_mode == "ESPNOW"
-                    else None
-                )
+                # ROUTER mode only: never accept RouterWindow in link mode,
+                # never accept ESPNOW $SAMPLE in router mode, and never accept
+                # unverified or mismatched-BSSID AP measurements.
+                if self.measure_mode != "router":
+                    continue
+                if item.source_mode is not None and item.source_mode != "AP":
+                    continue
+                if self.v2_source.get("desired") == "AP":
+                    if not self.is_v2_source_verified():
+                        continue
+                    desired_bssid = self.v2_source.get("desired_bssid")
+                    if desired_bssid and item.bssid.lower() != str(desired_bssid).lower():
+                        continue
+                self._last_router_no_signal = item.count <= 0
                 for sample in self.router_source.feed(item, now):
                     self.survey.add(
                         now,
@@ -209,7 +220,7 @@ class RuntimeState:
                         sample.meta.get("tx_mac"),
                         count=int(sample.meta.get("count") or 0),
                         lost=item.lost,
-                        basis=basis,
+                        basis=None,
                     )
             elif isinstance(item, TxStatusLine):
                 self.tx_monitor.feed(item, now)
@@ -237,6 +248,11 @@ class RuntimeState:
                 pass
             elif isinstance(item, LinkSummary):
                 self.devices.observe_rx_activity(active_port, now)
+                if self.measure_mode == "router":
+                    # Router/Wi-Fi mode must never mix ESP-NOW $RX packets into live RSSI.
+                    continue
+                if self.v2_source.get("desired") == "ESPNOW" and not self.is_v2_source_verified():
+                    continue
                 self.devices.observe_packet(item, now)
                 self.link_source.feed(item, now)
                 if not self.devices.is_selected(item.src_mac):
@@ -274,11 +290,61 @@ class RuntimeState:
                 "Reconnect the receiver and record the spot again."
             )
 
+    def clear_live_readings(self) -> None:
+        """Clear live RSSI readings on source change, disconnect, or board reset."""
+        self._last_selected_pkt_t = None
+        self._last_rssi = None
+        self._rssi_history.clear()
+        self._last_router_no_signal = False
+        self.router_source.reset()
+        self.link_source.reset()
+
+    def sync_v2_source(self, snapshot: dict[str, Any]) -> None:
+        """Update v2 source state from V2Driver and clear stale data on board reset."""
+        boot_count = int(snapshot.get("boot_count") or 0)
+        if boot_count > self._last_boot_count:
+            self._last_boot_count = boot_count
+            self.clear_live_readings()
+        self.v2_source = dict(snapshot)
+
+    def is_v2_source_verified(self) -> bool:
+        """True when no v2 source is active, or when $STATUS confirms the desired source."""
+        desired = self.v2_source.get("desired")
+        if not desired:
+            return True
+        if self.v2_source.get("restarted"):
+            return False
+        if not self.v2_source.get("status_verified"):
+            return False
+        return self.v2_source.get("reported") == desired
+
+    def v2_source_reason(self) -> str | None:
+        """Human-readable reason why the v2 source is not yet verified."""
+        desired = self.v2_source.get("desired")
+        if not desired:
+            return None
+        if self.v2_source.get("restarted"):
+            return "RX board restarted"
+        if self.v2_source.get("error"):
+            return str(self.v2_source["error"])
+        reported = self.v2_source.get("reported")
+        if reported and reported != desired:
+            return "Source mismatch"
+        if not self.v2_source.get("status_verified"):
+            return (
+                "Waiting for AP confirmation"
+                if desired == "AP"
+                else "Configuring selected source"
+            )
+        return None
+
     def set_measure_mode(self, mode: str) -> None:
         """Choose link mode (two boards) or router mode (one board)."""
         clean = str(mode).strip().lower()
         if clean not in ("link", "router"):
             raise ValueError("Measurement mode must be link or router.")
+        if clean != self.measure_mode:
+            self.clear_live_readings()
         self.measure_mode = clean
 
     def alive_flags(self, now: float) -> dict[str, bool]:
@@ -518,6 +584,8 @@ class RuntimeState:
                 "NO DATA",
                 self.devices.port_error or "RX disconnected — check the USB cable and port",
             )
+        if self.v2_source.get("desired") and not self.is_v2_source_verified():
+            return "NO DATA", self.v2_source_reason() or "Configuring selected source"
         if self.measure_mode == "router":
             window = self.router_source.last_window
             if window is None:
@@ -526,8 +594,10 @@ class RuntimeState:
             if age * 1000.0 > NO_DATA_AFTER_MS:
                 return (
                     "NO DATA",
-                    f"No router window for {age:.1f} s — check the receiver and the router",
+                    f"No recent measurements ({age:.1f} s)",
                 )
+            if self._last_router_no_signal or self.router_source._all_recent_zero(now):
+                return "NO SIGNAL", "No signal detected"
             rate = self.router_source.window_rate(now)
             return "OK", f"Router windows at {rate:.1f}/s, last {age:.1f} s ago"
         selected = self.devices.selected_source()
@@ -567,16 +637,23 @@ class RuntimeState:
                 or "No receiver heard. Check the USB cable and close Arduino Serial Monitor.",
             }
         status, reason = self.link_health(now)
-        if status == "NO DATA":
+        if status in ("NO DATA", "NO SIGNAL"):
             return {"state": "no_data", "label": "No data", "reason": reason}
         return {"state": "receiving", "label": "Receiving", "reason": reason}
 
+    # [LIVE SNAPSHOT]
+    # Builds the real-time JSON frame broadcast over /ws. Checks 2s freshness and
+    # ensures Router mode always reads router_source (never ESP32 TX fallback).
     def snapshot(self, now: float, now_iso: str | None = None) -> dict[str, object]:
         stamp = now_iso or _iso_now()
         status, reason = self.link_health(now)
         selected = self.devices.selected_source()
-        age_ms = self.link_age_ms(now)
-        stale = status == "NO DATA"
+        age_ms = (
+            round(max(0.0, (now - self.router_source.last_window) * 1000.0), 1)
+            if self.measure_mode == "router" and self.router_source.last_window is not None
+            else self.link_age_ms(now)
+        )
+        stale = status in ("NO DATA", "NO SIGNAL")
 
         router_mode = self.measure_mode == "router"
         if stale or (selected is None and not router_mode):
@@ -587,8 +664,8 @@ class RuntimeState:
             med_10s, std_10s = None, None
             min_10s, max_10s = None, None
             received_pkts = None
-        elif selected is None:
-            # Router mode: the receiver's own windows are the live readout.
+        elif router_mode:
+            # Router mode: ALWAYS use the receiver's router windows, never ESP32 TX.
             windows = self.router_source.windows
             last = windows[-1] if windows else None
             rssi_val = (
@@ -643,6 +720,10 @@ class RuntimeState:
                 "age_ms": age_ms,
                 "status": status,
                 "reason": reason,
+                "measure_mode": self.measure_mode,
+                "source_verified": self.is_v2_source_verified(),
+                "no_signal": status == "NO SIGNAL",
+                "v2_source": self.v2_source,
                 "rssi_median_2s": med_2s,
                 "rssi_std_2s": std_2s,
                 "rssi_median_10s": med_10s,

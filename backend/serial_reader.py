@@ -75,6 +75,9 @@ def open_serial(port: str, baud: int) -> serial.Serial:
     return handle
 
 
+# [SERIAL THREAD]
+# Runs a background thread so USB serial reads never block FastAPI. It opens
+# COM ports with DTR/RTS off (no board reset), feeds V2Driver, and auto-reconnects.
 class SerialReader:
     """Threaded reader that hands parsed line batches back on the asyncio loop."""
 
@@ -143,7 +146,7 @@ class SerialReader:
         stats = self._parser.stats
         return {
             "lines": list(self._raw_log),
-            "malformed": int(stats.malformed),
+            "malformed": max(int(stats.malformed), int(self._v2.pipe_stats.get("malformed", 0))),
             "total_lines": int(stats.lines),
             "last_error": stats.last_error,
             "firmware": self._v2.firmware,
@@ -321,7 +324,7 @@ class SerialReader:
             "lines": [{"kind": kind, "text": text} for kind, text in recent[-20:]],
             "line_count": int(stats.lines),
             "parsed": parsed,
-            "malformed": int(stats.malformed),
+            "malformed": max(int(stats.malformed), int(self._v2.pipe_stats.get("malformed", 0))),
             "ignored": int(stats.ignored),
             "rate_hz": round(rate, 1),
             "last_error": stats.last_error,

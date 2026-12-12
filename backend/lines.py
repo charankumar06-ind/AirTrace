@@ -205,7 +205,8 @@ class AckLine:
 
 @dataclass(frozen=True, slots=True)
 class ApScanLine:
-    """One network from ``SCAN``: ``A,<bssid>,<ch>,<rssi>,<ssid>`` or ``$AP,<ssid>,<bssid>,<rssi>,<ch>,<auth>``."""
+    """One network from ``SCAN``: ``A,<bssid>,<ch>,<rssi>,<ssid>``
+    or ``$AP,<ssid>,<bssid>,<rssi>,<ch>,<auth>``."""
 
     bssid: str
     channel: int
@@ -412,6 +413,9 @@ def _v2_sample(fields: list[str]) -> Line | None:
     )
 
 
+# [LINE PARSER]
+# Converts raw ASCII lines from the ESP32 ($BOOT, $STATUS, $SAMPLE, $RX, $AP)
+# into typed Python dataclasses while rejecting binary noise and malformed lines.
 def _parse_v2(line: str) -> Line | None:
     """Translate one ``$`` line from the v2.0 sketches into a v4 record."""
     global _V2_OWN_MAC
